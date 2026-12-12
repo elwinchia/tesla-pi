@@ -3311,6 +3311,9 @@ carplay.onmessage = (ev) => {
       carplayState.reset()
       plugged = false
       setPhoneWifiDown(false, 'unplugged')
+      // Back to real probes at the quick idle rate, not after the slow
+      // in-session wait that was armed while the phone was plugged.
+      schedulePhoneProbe()
       // Name the failure that cost two hours to find by hand.
       //
       // Wireless CarPlay is two links: Bluetooth for control, then the phone has
@@ -3596,6 +3599,22 @@ async function phoneTick() {
   // Nothing to decide: with on-demand off the adapter is always open, and
   // without the helper or a learned address there is nobody to look for.
   if (!phoneNear || !onDemand || !phoneBtMac || !phoneHelperPresent()) {
+    schedulePhoneProbe(PHONE_POLL_ACTIVE_MS)
+    return
+  }
+  // A phone in a session is proof enough that it is in the car, so keep the
+  // lease on that and leave the phone's radio alone. Once CarPlay is up the
+  // iPhone hands its link to the adapter over to Wi-Fi, often stops answering
+  // these calls at all (2026-11-13: several "absent" probes mid-drive with the
+  // picture fine), and Apple's guidance for head units is no Bluetooth paging
+  // during a session. The lease still matters here: it is what keeps CarPlay
+  // running while the browser is hidden behind the map.
+  if (plugged) {
+    phone.sightings++
+    const wasHeld = phoneLeaseUntil > Date.now()
+    phoneLeaseUntil = Date.now() + PHONE_LEASE_MS
+    notePhoneState('near', { via: 'session' })
+    if (!wasHeld) syncDemand('phone_session')
     schedulePhoneProbe(PHONE_POLL_ACTIVE_MS)
     return
   }
