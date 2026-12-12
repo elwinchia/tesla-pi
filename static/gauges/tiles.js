@@ -32,8 +32,9 @@ const TACH = { cx: T.tach[0] + T.tach[2] / 2 }
 const SMALL_R = 56
 
 const YEL = '#e8bb2c', ORG = '#f29a4a', RED = '#d6392c'
-// Day: the same instrument in Tesla's light UI, on its #d6d7d6 floor. Near-
-// white tiles with a soft shadow and a mid-grey edge; dark grey numerals and
+// Day: the same instrument in Tesla's light UI, on #ededee (the car's own
+// light-theme visualisation background, measured in the car). Near-white
+// tiles with a soft shadow and a mid-grey edge; dark grey numerals and
 // needles; the colour coding kept but darkened, with no glow; the time
 // circuit a daylight LCD (dark green on pale glass).
 const D = '.gs-tiles[data-theme=day]'

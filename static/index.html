@@ -24,6 +24,10 @@
   <style>
   /* ─────────────────────────  TOKENS  ───────────────────────── */
   :root {
+    /* The floor grey of the Tesla's own light-theme screen, measured in the
+       car; CarPlay floats on it in day. Same value as --dash-a in
+       rev-gauge.css (the dash band), which this page loads only with the dash. */
+    --cp-floor: #ededee;
     --mcu-bg: #f4f4f1;
     --mcu-surface: #fbfbf9;
     --mcu-surface-hi: #ffffff;
@@ -151,6 +155,36 @@
     background: radial-gradient(120% 90% at 50% 38%, var(--dash-a) 0%, var(--dash-b) 100%);
   }
   #carplay-dock.rv-dock.rv-dark { background: radial-gradient(120% 90% at 50% 38%, #121a26 0%, #070a10 100%); }
+  /* Day: CarPlay floats on the Tesla's own floor grey (--cp-floor), in
+     full screen and in wide over the light dash.
+     - The stage behind the video takes the floor colour, so the corners
+       outside the squircle clip (#player) and, in full screen, the bars
+       beside the video match the car's screen, not the page's warm white.
+     - A soft shadow under the video. It is a static layer behind the canvas
+       (::after, z-index -1 inside the isolated stage), not a filter on the
+       canvas, so the car's GPU does not re-blur it on every video frame.
+       It is sized like the canvas (which fits the viewport at the video's
+       ratio, --cp-ar, set by JS, centred), since in full screen the video
+       can be narrower than the stage. The stage is already position:
+       relative and paints after the dock, so in wide the shadow falls over
+       the band's top edge. isolation (not a z-index) keeps the stage in its
+       old place among later overlays. */
+  html:not(.night)[data-aspect="full"] #route-carplay { background: var(--cp-floor); min-height: 100vh; }
+  html:not(.night)[data-aspect="full"] #carplay-stage,
+  html:not(.night) #route-carplay:has(#carplay-dock.rv-dock:not(.rv-dark)) #carplay-stage {
+    background: var(--cp-floor);
+    isolation: isolate;
+  }
+  html:not(.night)[data-aspect="full"] #carplay-stage::after,
+  html:not(.night) #route-carplay:has(#carplay-dock.rv-dock:not(.rv-dark)) #carplay-stage::after {
+    content: ""; position: absolute; top: 0; left: 50%; z-index: -1; pointer-events: none;
+    width: min(100vw, 100vh * var(--cp-ar, 1.2834)); aspect-ratio: var(--cp-ar, 1.2834);
+    transform: translateX(-50%);
+    /* ≈ the squircle's visual radius (SQUIRCLE_RADIUS, ~3.6 % of the width,
+       plus its smoothing); % radii follow the box in both aspects. */
+    border-radius: 4.5% / calc(4.5% * var(--cp-ar, 1.2834));
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.16), 0 1px 4px rgba(0, 0, 0, 0.10);
+  }
   /* The engine sound's settings (rev.html?embed=1) in a sheet over CarPlay,
      so changing car or gauge style does not leave the page and drop CarPlay. */
   #rev-sheet {
@@ -3141,6 +3175,8 @@
   player.width = window.innerWidth;
   player.height = player.width * carplayHeight / carplayWidth;
   player.style.aspectRatio = carplayWidth + ' / ' + carplayHeight;
+  // The shadow layer behind the video is sized at the same ratio (CSS above).
+  document.getElementById('carplay-stage').style.setProperty('--cp-ar', String(carplayWidth / carplayHeight));
   let canvas = player.transferControlToOffscreen();
   const worker = new Worker("./worker.js");
   worker.addEventListener("message", (ev) => {
