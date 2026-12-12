@@ -7,8 +7,32 @@ let frameCount = 0;
 let fps = 60;
 let frameDuration = (1000 / fps) | 1;
 // Set up a VideoDecoer.
+// Latency probe (page opened with ?probe=1, see latency-core.js). The page
+// sends each chunk's seq and receive time; this records when the decoder gave
+// the frame back and when it was drawn, and posts them in batches so the page
+// does not get a message per frame. Empty and untouched when not probing.
+// `gaps`: frames the Pi stamped that never reached this worker (counted from
+// the sequence numbers as they arrive). `superseded`: frames that arrived and
+// decoded but were replaced before an animation frame drew them.
+const probe = { byTs: new Map(), done: [], superseded: 0, gaps: 0, lastSeq: -1, lastPost: 0 };
+const epochNow = () => performance.timeOrigin + performance.now();
+function probeFlush(force) {
+  const now = epochNow();
+  if (!force && now - probe.lastPost < 1000) return;
+  if (!probe.done.length && !probe.superseded && !probe.gaps) return;
+  probe.lastPost = now;
+  self.postMessage({ kind: "latFrames", frames: probe.done, superseded: probe.superseded, gaps: probe.gaps });
+  probe.done = [];
+  probe.superseded = 0;
+  probe.gaps = 0;
+}
+
   const decoder = new VideoDecoder({
     output(frame) {
+      if (probe.byTs.size) {
+        const p = probe.byTs.get(frame.timestamp);
+        if (p) p.dec = epochNow();
+      }
       // Schedule the frame to be rendered.
       renderFrame(frame);
     },
@@ -31,6 +55,10 @@ function renderFrame(frame) {
     requestAnimationFrame(renderAnimationFrame);
   } else {
     // Close the current pending frame before replacing it.
+    if (probe.byTs.size) {
+      const p = probe.byTs.get(pendingFrame.timestamp);
+      if (p) { probe.byTs.delete(pendingFrame.timestamp); probe.superseded++; }
+    }
     pendingFrame.close();
   }
   // Set or replace the pending frame.
@@ -50,8 +78,21 @@ function setlog(message) {
 // picture until the page was reloaded. Reported in the car 2026-09-04.
 let announcedFirstFrame = false;
 function renderAnimationFrame() {
-  renderer.draw(pendingFrame);
+  const ts = pendingFrame.timestamp;
+  // Read before draw(): it closes the frame, after which these read 0.
   const w = pendingFrame.displayWidth, h = pendingFrame.displayHeight;
+  renderer.draw(pendingFrame);
+  if (probe.byTs.size) {
+    const p = probe.byTs.get(ts);
+    if (p) {
+      probe.byTs.delete(ts);
+      p.paint = epochNow();
+      probe.done.push(p);
+      probeFlush(false);
+    }
+    // A frame the decoder never returned must not pin the map forever.
+    if (probe.byTs.size > 240) probe.byTs.clear();
+  }
   pendingFrame = null;
   // The page used to hide its "Connecting…" card as soon as BYTES arrived on
   // the socket, which is not the same thing as a picture. When the decoder
@@ -65,7 +106,7 @@ function renderAnimationFrame() {
 }
 
   // Startup.
-function start({canvas, data, key}) {
+function start({canvas, data, key, lat}) {
   if (renderer === null) {
     renderer = new WebGLRenderer("webgl2", canvas);
     const config = {
@@ -83,6 +124,11 @@ function start({canvas, data, key}) {
       data: data,
       timestamp: frameCount*frameDuration
     }
+  if (lat) {
+    if (probe.lastSeq >= 0 && lat.seq > probe.lastSeq + 1) probe.gaps += lat.seq - probe.lastSeq - 1;
+    probe.lastSeq = lat.seq;
+    probe.byTs.set(init.timestamp, lat);
+  }
   let chunk = new EncodedVideoChunk(init);
   decoder.decode(chunk);
   frameCount++;
@@ -105,6 +151,7 @@ self.addEventListener("message", message => {
   // message as an encoded chunk.
   if (m && m.type === 'expectFrame') {
     announcedFirstFrame = false;
+    probe.lastSeq = -1;   // a new /video socket: the Pi's sequence moved on meanwhile
     return;
   }
   start(m);

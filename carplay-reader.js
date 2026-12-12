@@ -25,6 +25,7 @@
 // downstream (CarplayNode's dispatch, our own prependListener) is unchanged.
 // CARPLAY_USB_PIPELINE=off puts node-carplay's original loop back.
 
+import { performance } from 'perf_hooks'
 import { MessageHeader } from 'node-carplay/node'
 
 const HEADER_LEN = 16
@@ -157,6 +158,10 @@ export function installPipelinedReader({ driver, log, inflight, chunk }) {
       try { message = header.toMessage(payload) }
       catch (err) { log('warn', 'usb_message_decode_failed', { type, msg: err.message }) }
       if (message) driver.emit('message', message)
+      // What node-carplay cannot use, plus every MediaData message (it decodes
+      // only subtypes 1 and 3 and drops navigation and call status): handed to
+      // carplay-state.js. type 42 = MediaData.
+      if (!message || type === 42) driver.emit('adapterRaw', { type, payload: payload || Buffer.alloc(0) })
     }
   }
 
@@ -228,6 +233,9 @@ export function installPipelinedReader({ driver, log, inflight, chunk }) {
       const view = res.data
       stats.bytes += view.byteLength
       append(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+      // When this read returned: the latency probe's "tUsb" for any message it
+      // completes (latency-probe.js). One property write per read.
+      driver.lastReadAt = performance.timeOrigin + performance.now()
       try { drain() }
       catch (err) { log('error', 'usb_frame_failed', { msg: err.message }) }
     }

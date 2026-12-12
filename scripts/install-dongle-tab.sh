@@ -34,6 +34,13 @@ FIRMWARE_DIR=/var/lib/tesla-pi/firmware
 id "$SERVICE_USER" >/dev/null || { echo "service user $SERVICE_USER does not exist"; exit 1; }
 command -v lsblk   >/dev/null || { echo "lsblk not found (install util-linux)"; exit 1; }
 command -v python3 >/dev/null || { echo "python3 not found"; exit 1; }
+# uhubctl powers the CarPlay adapter off and on when the iPhone does not come
+# back after a restart (the helper's power-cycle verb). Debian main package,
+# upstream https://github.com/mvp/uhubctl.
+if ! command -v uhubctl >/dev/null; then
+    echo "=== installing uhubctl (Debian package) ==="
+    DEBIAN_FRONTEND=noninteractive apt-get install -y uhubctl >/dev/null
+fi
 
 echo "=== installing $HELPER_DST ==="
 if [[ ! -s "$HELPER_DST" ]] || ! cmp -s "$HELPER_SRC" "$HELPER_DST"; then

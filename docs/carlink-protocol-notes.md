@@ -462,3 +462,70 @@ Not tried, and deliberately so: commands **28/31**. They are the semantically
 exact lever (stop advertising, enter low power) but appear only in the 2025.10
 firmware RE notes, and this dongle is pinned to 2024.01.19 and must not be
 updated. A dongle wedged in the car is a worse outcome than one merely closed.
+
+## Navigation, call status and shortcuts (2026-12-10)
+
+What the adapter can tell the host beyond video, audio and now-playing, per the
+community reverse engineering in
+[lvalen91/CPC200-CCPA_resources](https://github.com/lvalen91/CPC200-CCPA_resources)
+(`usb_protocol.md`, `command_ids.md`, `video_protocol.md`). **Those docs verified
+this on 2025 firmware; nothing in them covers our 2024.01.19 build.** The first
+navigated drive settles it — see the checklist below.
+
+node-carplay 4.1.0 drops all of it: MediaData subtypes other than 1 and 3 end in
+`Unexpected media type`, and message types it has no class for never leave
+`toMessage()`. `carplay-reader.js` now emits those as `adapterRaw`, and
+`carplay-state.js` reads them into one state the page receives as
+`carplayState` (Status → Car → "CarPlay now"; also `window.carplayState` and a
+`carplaystate` event for the dash later).
+
+| Source | What | Notes |
+|---|---|---|
+| MediaData (0x2A) subtype 200 | NaviJSON: `NaviStatus`, `NaviManeuverType` (0–53), `NaviRemainDistance` (m to the turn), `NaviDistanceToDestination` (m), `NaviTimeToDestination` (s, a countdown), `NaviRoadName`, `NaviTurnSide`, `NaviTurnAngle` (an enum), `NaviRoundaboutExit`, `NaviDestinationName`, `NaviAPPName` | Only while Apple Maps navigates, ~1/s, and only when BoxSettings `DashboardInfo` has bit 2 (route guidance) set — we now send `DashboardInfo: 5` (media + route; `CARPLAY_DASHBOARD_INFO`). Packets are partial; `NaviStatus: 0` ends guidance. Lane guidance and junction views are not forwarded by stock firmware |
+| MediaData (0x2A) subtype 100 | CallStatus JSON: `CallStatus` (0 idle, 1 dialing, 2 ringing, 3 connecting, 4 active), `CallDirection` (1 in, 2 out), `CallName`, `CallNumber` | Said to be sent regardless of `DashboardInfo` |
+| 0x0B CarPlayModeChange | 7 u32s: hand, night, screen, audio, phone, speech, navi modes | Layout from a summary, unverified — logged raw as `carplay_mode_change` |
+| 0x2C NaviVideoData | A second H.264 stream of the maneuver card for a cluster | Needs `naviScreenInfo` in BoxSettings, an `AdvancedFeatures=1` unlock done on the adapter's own shell, and the Command 508 handshake. Not attempted |
+| AudioData commands | 4/5 call, 6/7 navigation voice, 8/9 Siri start/stop | Already arriving; now also feed "Talking" |
+
+**There is no "which app is on screen" message.** The page can know: navigating
+and the next turn, the call, who is talking, the app playing audio
+(`MediaAPPName`), and the app we last opened with a shortcut.
+
+**Shortcuts** (Command 0x08 ids, `SHORTCUTS` in `carplay-state.js`; the page
+sends a name, never a raw id): open Maps 400, Phone 401, Music 402, Now Playing
+403 (the only apps it can open); Siri press/release 5/6; answer 300, hang up
+301; D-pad left/right/up/down 100–103, select press/release 104/105, back 106;
+knob 111–114; music home 200. Which ones our firmware honours is untested —
+Status → Car → "CarPlay shortcuts (test)".
+
+**Privacy.** Road, destination and caller names reach the page (the car's own
+screen) but never the journal: logged samples replace every string with its
+length (`redact()`).
+
+### First-drive checklist
+
+1. Open the page and start Apple Maps navigation to anywhere a few turns away.
+2. Status → Car → "CarPlay now": does "Navigating" say Yes, and do the next
+   turn, distance and road match the phone? Note any maneuver whose name looks
+   wrong (the names are the first 15 of the documented 0–53 list, unconfirmed).
+3. Have someone call you; watch "Call" go ringing → active → None.
+4. Hold "Siri (hold)", then try each shortcut once, parked; note works / doesn't.
+5. Afterwards:
+   `journalctl -u tesla-pi -o cat | grep -E 'adapter_msg|navi_|call_status|carplay_mode_change|carplay_shortcut|now_playing_first'`
+   — `adapter_msg_sample` lines with `kind: navi` mean our firmware sends route
+   guidance; none during a navigated drive means it does not.
+
+### Result on our firmware (2026-12-12): no MediaData at all
+
+The Pi's journal from 2026-12-05 to 2026-12-12 covers 35 CarPlay sessions,
+including one drive with Apple Maps guiding and Spotify playing inside CarPlay.
+It holds **no MediaData (0x2A) message of any subtype** and no 0x0B mode change.
+That means no track JSON (`now_playing_first` never logged, and the song strip
+has never shown), no NaviJSON and no CallStatus. This held both before and after
+`DashboardInfo: 5` was sent, across several adapter power-ups. The raw path
+works: the unrecognised types 0x23–0x26 (35–38, Bluetooth/Wi-Fi peer events
+carrying a phone's Bluetooth address as ASCII) arrive and are sampled.
+
+Conclusion: `2024.01.19.1541CAY` does not forward iAP2 now-playing or route
+guidance to the host. Getting either would need different adapter firmware.
+The shortcuts 400–403 (Maps, Phone, Music, Now Playing) do work on it.

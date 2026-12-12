@@ -49,6 +49,7 @@ usage() {
 usage: tesla-pi-dongle <verb>
   targets                        # JSON list of writable removable FAT targets
   write <image> <device> <name>  # copy SRC_DIR/<image> to <device> as <name>
+  power-cycle                    # cut the CarPlay adapter's USB power for 3 s (a re-plug)
 EOF
     exit 2
 }
@@ -211,7 +212,60 @@ write_image() {
         "$device" "$destname" "$bytes" "$target"
 }
 
+# The CarPlay adapter, by USB id: 1314:1520 / 1314:1521 (Carlinkit). Nothing
+# else is ever switched by name; the caller cannot pick a hub or port.
+ADAPTER_VID=1314
+ADAPTER_PIDS="1520 1521"
+
+find_adapter() {
+    local d
+    for d in /sys/bus/usb/devices/*; do
+        [[ -r "$d/idVendor" && -r "$d/idProduct" ]] || continue
+        [[ "$(cat "$d/idVendor")" == "$ADAPTER_VID" ]] || continue
+        [[ " $ADAPTER_PIDS " == *" $(cat "$d/idProduct") "* ]] || continue
+        basename "$d"
+        return 0
+    done
+    return 1
+}
+
+# A real re-plug: the adapter loses power and reboots, which restarts its
+# Wi-Fi access point, and that is what gets a stuck iPhone to rejoin. Measured
+# on a Pi 4 (2026-12-10): switching only the adapter's port, or disabling it,
+# does NOT remove power — the adapter is back on the bus in 0.4-0.6 s with its
+# session state intact. The Pi 4's USB power is ganged: VBUS only drops when
+# the USB 2 hub (1-1) AND the USB 3 root hub (2) are both off, and then every
+# USB port goes dark for the cycle. Then the adapter takes ~7.7 s to boot. The
+# car's hotspot is on the built-in Wi-Fi (not USB), so it is unaffected; a USB
+# Wi-Fi stick re-associates by itself (measured: back within ~10 s).
+power_cycle() {
+    command -v uhubctl >/dev/null || die "uhubctl_missing"
+    local dev
+    dev=$(find_adapter) || die "adapter_not_found"
+    # dev is like 1-1.2: hub "1-1", port "2". Anything deeper than one hub is
+    # not a layout this was measured on, so fall back to that port alone and
+    # say so — the caller logs the mode.
+    local hub="${dev%.*}" port="${dev##*.}" model=""
+    [[ -r /proc/device-tree/model ]] && model=$(tr -d '\0' < /proc/device-tree/model)
+    if [[ "$model" == *"Raspberry Pi 4"* && "$hub" == "1-1" ]]; then
+        uhubctl -l 1-1 -a 0 >/dev/null 2>&1 || die "uhubctl_off_failed"
+        uhubctl -l 2 -a 0 >/dev/null 2>&1
+        sleep 3
+        uhubctl -l 2 -a 1 >/dev/null 2>&1
+        uhubctl -l 1-1 -a 1 >/dev/null 2>&1 || die "uhubctl_on_failed"
+        printf '{"ok":true,"mode":"ganged","adapter":"%s"}\n' "$dev"
+    else
+        [[ "$hub" =~ ^[0-9]+(-[0-9]+)(\.[0-9]+)*$ && "$port" =~ ^[0-9]+$ ]] || die "unexpected_topology"
+        uhubctl -l "$hub" -p "$port" -a cycle -d 3 >/dev/null 2>&1 || die "uhubctl_cycle_failed"
+        printf '{"ok":true,"mode":"port","adapter":"%s"}\n' "$dev"
+    fi
+}
+
 case "${1:-}" in
+    power-cycle)
+        [[ $# -eq 1 ]] || usage
+        power_cycle
+        ;;
     targets)
         [[ $# -eq 1 ]] || usage
         targets
