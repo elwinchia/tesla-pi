@@ -79,7 +79,17 @@ after the pedal**. A launch from rest is the worst case, because the first
 non-zero speed is what tells the engine the car is moving. Between fixes the
 engine keeps going at the last acceleration, so a pull sounds continuous
 rather than stepped. Acceleration is weighted toward the newest step, so a
-lift-off is heard at the next fix. The demo renders and the simulator use a
+lift-off is heard at the next fix.
+
+A fix never makes the speed jump (2026-12-14). Each GPS speed is a few
+tenths of a km/h off either way, so it lands a little above or below the
+line the engine was following. Jumping onto it put a step of up to 1.5 km/h
+into one 20 ms tick, once a second, which was plain to hear as a pitch
+staircase on a slow climb. Now the speed glides from where it is, at its
+current slope, onto the new line along a cubic curve over one fix
+interval (0.3–1 s). In a simulation with 0.1 m/s of GPS noise, the worst
+tick went from 1.47 to 0.09 km/h. The cost is about 0.1–0.16 s more before
+a launch or a lift-off moves the pitch. The load still changes at the fix. The demo renders and the simulator use a
 1 Hz fix rate on purpose, so what you hear at a desk is what the car will do.
 
 Ways to close the gap later, in order of effort:

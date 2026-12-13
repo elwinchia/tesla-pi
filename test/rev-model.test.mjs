@@ -35,6 +35,24 @@ test('SpeedTracker sees a lift-off within one fix', () => {
   assert.ok(tr.accel < 0, `accel=${tr.accel}`)
 })
 
+test('SpeedTracker glides onto noisy fixes: no step in the speed at a fix', () => {
+  // A slow climb (0.4 m/s^2) with GPS-like noise on each 1 Hz fix. Jumping
+  // to each fix put a 1.5 km/h step in one 20 ms tick, heard as a staircase
+  // in the engine's pitch.
+  let seed = 7
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647)
+  const tr = new SpeedTracker()
+  let prev = null, worst = 0
+  for (let t = 0; t < 20000; t += 20) {
+    if (t % 1000 === 0) tr.push(t, 8 + 0.4 * t / 1000 + (rnd() - 0.5) * 0.4)
+    const v = tr.at(t).v
+    if (prev != null && t > 4000) worst = Math.max(worst, Math.abs(v - prev))
+    prev = v
+  }
+  const perTick = 0.4 * 0.02
+  assert.ok(worst < perTick * 4, `worst step ${(worst * 3.6).toFixed(3)} km/h per tick`)
+})
+
 test('SpeedTracker replaces a fix that arrives at the same instant', () => {
   const tr = new SpeedTracker()
   tr.push(0, 0); tr.push(1000, 5); tr.push(1000, 6)
