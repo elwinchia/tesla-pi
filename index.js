@@ -1521,6 +1521,35 @@ const phoneBack = createPhoneBackWatch({
   cycleGapMs: Number(process.env.CARPLAY_POWER_CYCLE_GAP_MS ?? 600000),
 })
 
+// ---- "Restart adapter" button ------------------------------------------------
+// The same 3 s USB power cut phoneBack uses, on the driver's tap. Wanted after
+// 2026-12-12 18:08 and 12-13 09:01: the adapter came up but never started
+// looking for the phone (no 1003, no Bluetooth address, for 23 and 14 minutes),
+// and phoneBack only steps in when a phone was connected before the restart.
+// When the adapter did reboot (09:15, a USB glitch), the phone was back in 9 s.
+// One tap per CARPLAY_MANUAL_REPLUG_GAP_MS, so a double tap is one cut.
+const MANUAL_REPLUG_GAP_MS = Number(process.env.CARPLAY_MANUAL_REPLUG_GAP_MS ?? 30000)
+let manualReplugAt = -Infinity     // performance.now(): clock_set must not matter
+
+function requestManualReplug(ws) {
+  const reply = (o) => { try { ws.send(JSON.stringify({ type: 'adapterReplug', ...o })) } catch {} }
+  const sinceMs = performance.now() - manualReplugAt
+  const why = !dongleHelperPresent() ? 'no_helper'
+    : phoneBack.cycling ? 'cycling'
+    : sinceMs < MANUAL_REPLUG_GAP_MS ? 'too_soon'
+    : restartInFlight ? 'busy'
+    : null
+  if (why) {
+    log('info', 'adapter_replug_refused', { why })
+    reply({ ok: false, why })
+    return
+  }
+  manualReplugAt = performance.now()
+  log('warn', 'adapter_replug_requested', { source: 'button', plugged, started: carplayStarted })
+  reply({ ok: true })
+  restartCarplay('power_cycle_manual')
+}
+
 async function restartCarplay(reason) {
   if (shuttingDown) {
     log('debug', 'restart_skipped', { reason, why: 'shutting_down' })
@@ -1575,7 +1604,7 @@ async function runRestart(reason) {
     await settleThenStop()
     await sleep(DETACH_SETTLE_MS)
   }
-  if (reason === 'power_cycle') await phoneBack.powerCycle()
+  if (reason === 'power_cycle' || reason === 'power_cycle_manual') await phoneBack.powerCycle()
   // Nobody is looking. Everything above (the stop, the state reset) still had
   // to happen — this is the point where an always-on build would have started
   // courting the phone again, and an on-demand one must not.
@@ -2541,6 +2570,8 @@ socketControl.on('connection', (ws) => {
       // long the socket took to come back — see docs/carplay-on-demand.md.
       if (msg.value && Number.isFinite(msg.awayMs)) lastAwayMs = Math.round(msg.awayMs)
       syncDemand(msg.value ? 'client_visible' : 'client_hidden')
+    } else if (msg.type === 'restartAdapter') {
+      requestManualReplug(ws)
     } else if (msg.type === 'statusReq') {
       ws.send(JSON.stringify({ type: 'statusReq', data: carplayPhase(), phone: phoneLabel() }))
       if (phoneWifiDownAt) ws.send(JSON.stringify({ type: 'phoneWifi', down: true }))

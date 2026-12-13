@@ -520,6 +520,21 @@
   }
   #overlay-exit:hover { color: var(--mcu-text); border-color: var(--mcu-stroke-hi); }
   #overlay-exit:active { background: var(--mcu-surface-hi); }
+  #overlay-replug {
+    appearance: none;
+    margin-left: auto;
+    background: var(--mcu-surface-hi);
+    color: var(--mcu-text);
+    border: 1px solid var(--mcu-stroke-hi);
+    border-radius: var(--mcu-radius-md);
+    padding: 10px 18px;
+    font: 500 14px -apple-system, system-ui, sans-serif;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  }
+  #overlay-replug[hidden] { display: none; }
+  #overlay-replug:active { background: var(--mcu-stroke); }
+  #overlay-replug:disabled { opacity: 0.5; cursor: default; }
   @media (max-width: 720px) {
     .overlay-steps { grid-template-columns: repeat(2, 1fr); gap: 14px 12px; }
     .status-overlay-card { padding: 22px 22px; }
@@ -1847,6 +1862,10 @@
               <svg width="16" height="16" aria-hidden="true"><use href="#i-chev-left"/></svg>
               Launcher
             </button>
+            <!-- Same as unplugging the adapter and plugging it back in (a 3 s USB
+                 power cut). Shown only while we wait on the phone; see
+                 setHeadline() and requestManualReplug() in index.js. -->
+            <button id="overlay-replug" type="button" hidden>Restart adapter</button>
           </div>
         </div>
       </div>
@@ -3384,6 +3403,11 @@
   // expectPhoneBack): 'cycling' while it re-plugs the adapter, 'ask' when the
   // phone still did not return and only the phone can fix it. null otherwise.
   let phoneBackState = null;
+  // "Restart adapter": when the driver last tapped it (for the 30 s lockout and
+  // the card's wording while the cut runs), and why the Pi last refused one.
+  const REPLUG_LOCK_MS = 30000;
+  let replugTappedAt = 0;
+  let replugRefused = null;
   let pollTimer = null;
 
   function showOverlay(reason) {
@@ -3459,7 +3483,36 @@
         : 'pending';
     }
   }
+  // Offered only while we are waiting on the phone: the adapter is up with no
+  // phone, the phone dropped its Wi-Fi, or phoneBack gave up and asked. Not
+  // while a cut is already running, and locked for 30 s after a tap.
+  const replugBtn = document.getElementById('overlay-replug');
+  let replugUnlockTimer = null;
+  function renderReplug() {
+    const offered = wsState.control === 'open' && phoneBackState !== 'cycling' && !videoDecodeError
+      && (phoneBackState === 'ask' || carplayState === 'unplugged'
+          || (carplayState === 'plugged' && phoneWifiDown));
+    replugBtn.hidden = !offered;
+    const lockedFor = REPLUG_LOCK_MS - (Date.now() - replugTappedAt);
+    replugBtn.disabled = lockedFor > 0 || replugRefused === 'no_helper';
+    replugBtn.textContent = replugRefused === 'no_helper' ? 'Restart not installed'
+      : lockedFor > 0 ? 'Restarting…' : 'Restart adapter';
+    if (lockedFor > 0 && !replugUnlockTimer) {
+      replugUnlockTimer = setTimeout(() => { replugUnlockTimer = null; setHeadline(); }, lockedFor + 50);
+    }
+  }
+  replugBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (replugBtn.disabled) return;
+    replugTappedAt = Date.now();
+    replugRefused = null;
+    console.log('restart adapter: tapped');
+    try { control.send(JSON.stringify({ type: 'restartAdapter' })); } catch (err) { replugTappedAt = 0; }
+    setHeadline();
+  });
+
   function setHeadline() {
+    renderReplug();
     const h = document.getElementById('status-headline');
     const t = document.getElementById('status-headline-text');
     const s = document.getElementById('status-headline-sub');
@@ -3485,7 +3538,9 @@
     } else if (phoneBackState === 'cycling') {
       h.classList.add('warn');
       t.textContent = 'Restarting the adapter…';
-      s.textContent = 'Your iPhone did not come back after the restart, so the adapter is being re-plugged automatically. About 20 seconds.';
+      s.textContent = Date.now() - replugTappedAt < 60000
+        ? 'Like unplugging it and plugging it back in. About 20 seconds.'
+        : 'Your iPhone did not come back after the restart, so the adapter is being re-plugged automatically. About 20 seconds.';
       setSteps(1, null);
     } else if (phoneBackState === 'ask') {
       h.classList.add('err');
@@ -3508,7 +3563,7 @@
     } else if (carplayState === 'unplugged') {
       h.classList.add('warn');
       t.textContent = 'Waiting for your phone';
-      s.textContent = 'Connect your phone to start CarPlay.';
+      s.textContent = 'Connect your phone to start CarPlay. Not connecting? Tap Restart adapter.';
       setSteps(2, 'phone', 'attention');
     } else if (carplayState === 'plugged' && phoneWifiDown) {
       h.classList.add('warn');
@@ -6906,6 +6961,16 @@
           phoneBackState = msg.state || null;
           console.log('phone back watch: ' + (phoneBackState || 'clear'));
           if (phoneBackState) showOverlay('phone-back-' + phoneBackState);
+          setHeadline();
+          break;
+        case 'adapterReplug':
+          // The Pi's answer to a tap. A refusal unlocks the button again
+          // (except 'too_soon'/'cycling': one cut is already on its way).
+          console.log('restart adapter: ' + (msg.ok ? 'accepted' : 'refused (' + msg.why + ')'));
+          if (!msg.ok) {
+            replugRefused = msg.why || 'refused';
+            if (msg.why === 'no_helper' || msg.why === 'busy') replugTappedAt = 0;
+          }
           setHeadline();
           break;
         case 'phoneWifi':
