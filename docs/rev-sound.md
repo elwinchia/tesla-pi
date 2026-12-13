@@ -652,9 +652,9 @@ behind itself; it sits on the dock's own background.
 
 **Day and night.** Every style has both, following the car's theme like
 the rest of the page. At night they sit on plain black with
-their backlighting and glows; in day on the floor grey of Tesla's own
-light-theme screen (`#d6d7d6`, the floor under the car in the
-[Tesla Dashboard UI Component Library](https://www.figma.com/community/file/1382192547846546595/tesla-dashboard-ui-component-library)),
+their backlighting and glows; in day on `#ededee`, the background of
+the car's own light-theme visualisation beside the dock (measured from an
+in-car photo against the car's screen, so the band matches it),
 with light faces, dark numerals and the glows turned into a daylight
 print. Each style's svg carries `data-theme`, and its CSS keys the day
 colours off it.

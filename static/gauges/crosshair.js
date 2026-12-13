@@ -110,7 +110,8 @@ export default class CrosshairStyle extends GaugeStyle {
       .gs-crosshair .cx-tyres.warn .cx-tyre { fill: #ff5a3c; }
       .gs-crosshair .cx-tyres.warn .cx-wheel { fill: #ff5a3c; }
 
-      /* Day: the same instrument in Tesla's light UI, on the #d6d7d6 floor.
+      /* Day: the same instrument in Tesla's light UI, on #ededee (the car's
+         light-theme visualisation background, measured in the car).
          Light faces in pale metal bezels, the sweeps in solid darker amber
          with no glow, dark grey type. */
       .gs-crosshair[data-theme=day] .st-bz0 { stop-color: #e4e6e8; }

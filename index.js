@@ -13,12 +13,15 @@ import CarplayNode, {
   Plugged, BoxInfo, SoftwareVersion, ManufacturerInfo,
   BluetoothDeviceName, BluetoothPIN, WifiDeviceName,
   AudioCommand, decodeTypeMap, SendAudio, SendCommand,
-  SendDisconnectPhone, SendCloseDongle,
+  SendDisconnectPhone, SendCloseDongle, SendBoxSettings,
 } from 'node-carplay/node'
 import { usb } from 'usb'
 import { createRetroarchBridge } from './retroarch-bridge.js'
 import { createKaraokeBridge } from './karaoke-bridge.js'
 import { installPipelinedReader } from './carplay-reader.js'
+import { createLatencyProbe } from './latency-probe.js'
+import { createPhoneBackWatch } from './phone-back.js'
+import { createCarplayState, SHORTCUTS } from './carplay-state.js'
 import {
   MODELS as FIRMWARE_MODELS, FIRMWARE_REPO, FIRMWARE_COMMIT,
   parseVersion, modelFor, catalogFor, createFirmwareStore, storeWritable,
@@ -725,6 +728,47 @@ const usbReader = USB_PIPELINE
   ? installPipelinedReader({ driver: carplay.dongleDriver, log, inflight: USB_INFLIGHT, chunk: USB_CHUNK })
   : null
 if (!usbReader) log('info', 'usb_pipeline_disabled')
+
+// Ask the adapter for route guidance. BoxSettings field DashboardInfo is a
+// bit mask: 0 media player, 1 vehicle status, 2 route guidance (lvalen91
+// CPC200-CCPA docs; captures used 5). node-carplay's BoxSettings JSON has no
+// such key, so add it to the one it sends at start. With bit 2 set the adapter
+// should send NaviJSON (MediaData subtype 200) while Apple Maps navigates —
+// verified on 2025 firmware only; carplay-state.js logs whether ours does.
+// CARPLAY_DASHBOARD_INFO=-1 leaves the setting out entirely.
+const DASHBOARD_INFO = Number(process.env.CARPLAY_DASHBOARD_INFO ?? 5)
+{
+  const original = SendBoxSettings.prototype.getPayload
+  SendBoxSettings.prototype.getPayload = function () {
+    const buf = original.call(this)
+    if (!(DASHBOARD_INFO >= 0)) return buf
+    try {
+      const json = JSON.parse(buf.toString('ascii'))
+      json.DashboardInfo = DASHBOARD_INFO
+      return Buffer.from(JSON.stringify(json), 'ascii')
+    } catch { return buf }
+  }
+}
+
+// What CarPlay is doing (navigation, calls, who is talking), from the
+// messages node-carplay drops. See carplay-state.js.
+const carplayState = createCarplayState({
+  log,
+  onChange: (state) => broadcast(socketControl, JSON.stringify({ type: 'carplayState', state }), { compress: false }),
+})
+carplay.dongleDriver.on('adapterRaw', ({ type, payload }) => {
+  try { carplayState.onRaw(type, payload) }
+  catch (err) { log('warn', 'adapter_raw_failed', { type, msg: err.message }) }
+})
+// One line every 5 minutes with how many of each kind arrived, when any did.
+{
+  let last = ''
+  setInterval(() => {
+    const c = carplayState.counts()
+    const sig = JSON.stringify(c)
+    if (sig !== last && sig !== '{}') { last = sig; log('info', 'adapter_msgs', { counts: c }) }
+  }, 300000).unref()
+}
 // Is the dongle actually on the bus? node-carplay's findDevice() answers this
 // by looping FOREVER with 3s sleeps until one appears, so calling start() with
 // no dongle attached costs a full START_TIMEOUT_MS and — because withTimeout
@@ -1453,6 +1497,59 @@ async function settleThenStop() {
   catch (err) { log('warn', 'stop_failed', { msg: err.message }) }
 }
 
+// ---- Did the phone come back? ----------------------------------------------
+// See phone-back.js: if a phone was connected before a restart and is not back
+// 30 s after the adapter is, re-plug the adapter (USB power cut via the root
+// helper); if it is still not back, tell the page. CARPLAY_PHONE_BACK=off
+// turns it off.
+const phoneBack = createPhoneBackWatch({
+  log,
+  announce: (state) => broadcast(socketControl, JSON.stringify({ type: 'phoneBack', state }), { compress: false }),
+  restart: (reason) => restartCarplay(reason),
+  callHelper: async () => parseHelperJson(await callDongleHelper(['power-cycle'], 20000)),
+  helperPresent: () => dongleHelperPresent(),
+  donglePresent: () => donglePresent(),
+  isPlugged: () => plugged,
+  demandOk: () => !onDemand || demandActive(),
+  isStarted: () => carplayStarted,
+  isRestarting: () => restartInFlight,
+  sleep,
+}, {
+  enabled: (process.env.CARPLAY_PHONE_BACK || 'on').toLowerCase() !== 'off',
+  backMs: Number(process.env.CARPLAY_PHONE_BACK_MS ?? 30000),
+  afterCycleMs: Number(process.env.CARPLAY_PHONE_BACK_AFTER_CYCLE_MS ?? 45000),
+  cycleGapMs: Number(process.env.CARPLAY_POWER_CYCLE_GAP_MS ?? 600000),
+})
+
+// ---- "Restart adapter" button ------------------------------------------------
+// The same 3 s USB power cut phoneBack uses, on the driver's tap. Wanted after
+// 2026-12-12 18:08 and 12-13 09:01: the adapter came up but never started
+// looking for the phone (no 1003, no Bluetooth address, for 23 and 14 minutes),
+// and phoneBack only steps in when a phone was connected before the restart.
+// When the adapter did reboot (09:15, a USB glitch), the phone was back in 9 s.
+// One tap per CARPLAY_MANUAL_REPLUG_GAP_MS, so a double tap is one cut.
+const MANUAL_REPLUG_GAP_MS = Number(process.env.CARPLAY_MANUAL_REPLUG_GAP_MS ?? 30000)
+let manualReplugAt = -Infinity     // performance.now(): clock_set must not matter
+
+function requestManualReplug(ws) {
+  const reply = (o) => { try { ws.send(JSON.stringify({ type: 'adapterReplug', ...o })) } catch {} }
+  const sinceMs = performance.now() - manualReplugAt
+  const why = !dongleHelperPresent() ? 'no_helper'
+    : phoneBack.cycling ? 'cycling'
+    : sinceMs < MANUAL_REPLUG_GAP_MS ? 'too_soon'
+    : restartInFlight ? 'busy'
+    : null
+  if (why) {
+    log('info', 'adapter_replug_refused', { why })
+    reply({ ok: false, why })
+    return
+  }
+  manualReplugAt = performance.now()
+  log('warn', 'adapter_replug_requested', { source: 'button', plugged, started: carplayStarted })
+  reply({ ok: true })
+  restartCarplay('power_cycle_manual')
+}
+
 async function restartCarplay(reason) {
   if (shuttingDown) {
     log('debug', 'restart_skipped', { reason, why: 'shutting_down' })
@@ -1495,6 +1592,7 @@ async function restartCarplay(reason) {
 
 async function runRestart(reason) {
   const wasStarted = carplayStarted
+  const hadPhone = plugged
   carplayStarted = false
   plugged = false
   phoneType = null
@@ -1506,6 +1604,7 @@ async function runRestart(reason) {
     await settleThenStop()
     await sleep(DETACH_SETTLE_MS)
   }
+  if (reason === 'power_cycle' || reason === 'power_cycle_manual') await phoneBack.powerCycle()
   // Nobody is looking. Everything above (the stop, the state reset) still had
   // to happen — this is the point where an always-on build would have started
   // courting the phone again, and an on-demand one must not.
@@ -1547,6 +1646,7 @@ async function runRestart(reason) {
       }
       carplayStarted = true
       log('info', 'carplay_started', { attempt })
+      phoneBack.expect(reason, hadPhone)
       return
     } catch (err) {
       log('warn', 'start_failed', { attempt, msg: err.message, backoff })
@@ -2326,7 +2426,7 @@ httpServer.on('upgrade', (req, socket, head) => {
     socket.destroy()
     return
   }
-  target.handleUpgrade(req, socket, head, (ws) => target.emit('connection', ws))
+  target.handleUpgrade(req, socket, head, (ws) => target.emit('connection', ws, req))
 })
 
 // Drop frames for a client whose send buffer is backed up (suspended Tesla
@@ -2335,6 +2435,9 @@ httpServer.on('upgrade', (req, socket, head) => {
 // reaps the socket — a memory-exhaustion risk. Dropping is safe: CarPlay
 // emits every chunk as a keyframe, so a lagging client recovers on the next.
 const WS_MAX_BUFFERED = 4 * 1024 * 1024 // 4 MB high-water mark
+// Opt-in latency probe (/?probe=1 on the page). Inert until such a page
+// connects; see latency-probe.js and docs/latency-probe.md.
+const latProbe = createLatencyProbe({ log })
 const broadcast = (server, payload, opts) => {
   for (const c of server.clients) {
     if (c.readyState !== 1) continue
@@ -2402,6 +2505,8 @@ socketControl.on('connection', (ws) => {
   ws.send(JSON.stringify({ type: 'carplayOnDemand', value: onDemand }))
   ws.send(JSON.stringify({ type: 'clockSync', value: clockSync }))
   ws.send(phoneNearMsg())
+  if (phoneBack.state()) ws.send(JSON.stringify({ type: 'phoneBack', state: phoneBack.state() }))
+  ws.send(JSON.stringify({ type: 'carplayState', state: carplayState.snapshot() }))
   // Replay the current track so a browser that loaded mid-song isn't blank
   // until the next media message.
   if (nowPlaying) ws.send(nowPlayingMsg())
@@ -2409,7 +2514,9 @@ socketControl.on('connection', (ws) => {
   ws.on('message', (raw) => {
     let msg
     try { msg = JSON.parse(raw.toString()) } catch { return }
+    if (latProbe.onControl(ws, msg)) return
     if (msg.type === 'click') {
+      if (msg.data && msg.data.type === 14) latProbe.onTouchDown()   // 14 = TouchAction.Down
       const { type, x, y } = msg.data
       if (process.env.LOG_TOUCH) log('debug', 'touch', { t: type, x: +x.toFixed(3), y: +y.toFixed(3) })
       try {
@@ -2436,6 +2543,7 @@ socketControl.on('connection', (ws) => {
         }
       }
       if (process.env.LOG_TOUCH) log('debug', 'multitouch', { n: arr.length, t: arr.map(t => t.action) })
+      if (arr.some(t => t.action === 1)) latProbe.onTouchDown()   // 1 = the client's "down"
       try {
         const wire = Buffer.allocUnsafe(16 + arr.length * 16)
         MessageHeader.asBuffer(0x17, arr.length * 16).copy(wire, 0)
@@ -2462,6 +2570,8 @@ socketControl.on('connection', (ws) => {
       // long the socket took to come back — see docs/carplay-on-demand.md.
       if (msg.value && Number.isFinite(msg.awayMs)) lastAwayMs = Math.round(msg.awayMs)
       syncDemand(msg.value ? 'client_visible' : 'client_hidden')
+    } else if (msg.type === 'restartAdapter') {
+      requestManualReplug(ws)
     } else if (msg.type === 'statusReq') {
       ws.send(JSON.stringify({ type: 'statusReq', data: carplayPhase(), phone: phoneLabel() }))
       if (phoneWifiDownAt) ws.send(JSON.stringify({ type: 'phoneWifi', down: true }))
@@ -2489,6 +2599,19 @@ socketControl.on('connection', (ws) => {
       // The page's Date.now(), sent on open and every few minutes. See the
       // Clock section for what happens to it.
       handleClockReport(Number(msg.now))
+    } else if (msg.type === 'carplayShortcut') {
+      // Test panel on Status → Car (and later the dash). Named, never a raw id
+      // from the page: only the documented commands in SHORTCUTS can be sent.
+      const id = Object.prototype.hasOwnProperty.call(SHORTCUTS, msg.name) ? SHORTCUTS[msg.name] : null
+      if (id == null) return
+      const live = carplayStarted && plugged
+      log('info', 'carplay_shortcut', { name: msg.name, id, sent: live })
+      if (!live) return
+      try {
+        sendCommand(id)
+        carplayState.onShortcut(msg.name)
+        requestRedraw('shortcut')
+      } catch (err) { log('error', 'send_shortcut_failed', { name: msg.name, msg: err.message }) }
     } else if (msg.type === 'mediaKey') {
       if (ALLOWED_MEDIA_KEYS.has(msg.key)) {
         log('info', 'media_key', { key: msg.key })
@@ -2530,8 +2653,9 @@ socketControl.on('connection', (ws) => {
 // and those have entirely different fixes. Reported still-slow 2026-09-14.
 let awaitingFirstFrameSince = 0
 
-socketVideo.on('connection', () => {
-  log('info', 'video_connected', { clients: socketVideo.clients.size, plugged, frames_total: videoFramesTotal })
+socketVideo.on('connection', (ws, req) => {
+  if (req) latProbe.attach(ws, req)
+  log('info', 'video_connected', { clients: socketVideo.clients.size, plugged, frames_total: videoFramesTotal, probe: !!ws.latProbe })
   awaitingFirstFrameSince = Date.now()
   kickKeyframe('video_connected')
 })
@@ -3092,6 +3216,7 @@ function handleMedia(m) {
     // A payload carrying a title is a whole new track. One without is a
     // position tick or a partial refresh, so merge its non-null fields onto
     // what we already have instead of blanking the strip every second.
+    if (t.app) carplayState.onTrack(t.app)
     if (t.title) {
       nowPlaying = t
     } else {
@@ -3134,7 +3259,12 @@ carplay.onmessage = (ev) => {
       videoFrameCount++
       videoFramesTotal++
       videoByteCount += ev.message.data.byteLength
-      broadcast(socketVideo, ev.message.data, { binary: true, compress: false })
+      if (latProbe.active) {
+        latProbe.tUsb = carplay?.dongleDriver?.lastReadAt
+        latProbe.sendVideo(socketVideo, ev.message.data, WS_MAX_BUFFERED)
+      } else {
+        broadcast(socketVideo, ev.message.data, { binary: true, compress: false })
+      }
       break
     case 'audio': {
       const m = ev.message
@@ -3154,6 +3284,7 @@ carplay.onmessage = (ev) => {
           meta: Object.fromEntries(Object.entries(m).filter(([k]) => k !== 'data')),
         })
       }
+      if (m.command != null) carplayState.onAudioCommand(m.command)
       // Siri and calls announce themselves here, and in browser mode that is
       // the cue for the page to open the cabin microphone. Nothing captures
       // until the phone asks: a page holding the mic open for a whole drive is
@@ -3188,6 +3319,7 @@ carplay.onmessage = (ev) => {
       framesAtPlug = videoFramesTotal
       broadcast(socketControl, JSON.stringify({ type: 'statusReq', data: 'plugged', phone: phoneLabel() }), { compress: false })
       log('info', 'phone_plugged', { phone: phoneLabel() })
+      phoneBack.plugged()
       // Re-apply current night mode — dongle resets to config.nightMode on each
       // session, so we replay the latest client-driven value after handshake.
       if (nightMode) applyNightMode(true, 'plugged')
@@ -3207,8 +3339,12 @@ carplay.onmessage = (ev) => {
       }
       break
     case 'unplugged': {
+      carplayState.reset()
       plugged = false
       setPhoneWifiDown(false, 'unplugged')
+      // Back to real probes at the quick idle rate, not after the slow
+      // in-session wait that was armed while the phone was plugged.
+      schedulePhoneProbe()
       // Name the failure that cost two hours to find by hand.
       //
       // Wireless CarPlay is two links: Bluetooth for control, then the phone has
@@ -3305,6 +3441,7 @@ usb.on('detach', async (device) => {
   // 13 s forever. Say nothing above debug and do nothing.
   // Counted by the attach half so one cycle is one increment; say nothing here.
   if (onDemand && !demandActive()) return
+  if (phoneBack.cycling) return   // our own re-plug; runRestart is waiting for it
   log('warn', 'usb_detach', { vid: CARLINKIT_VID })
   await sleep(DETACH_SETTLE_MS)
   restartCarplay('usb_detach')
@@ -3317,6 +3454,7 @@ usb.on('detach', async (device) => {
 usb.on('attach', (device) => {
   if (!isCarlinkit(device)) return
   if (carplayStarted) return
+  if (phoneBack.cycling) return   // our own re-plug; runRestart is waiting for it
   // Same idle re-enumeration as the detach handler above.
   if (onDemand && !demandActive()) { noteIdleUsbCycle(); return }
   log('info', 'usb_attach', { vid: CARLINKIT_VID })
@@ -3492,6 +3630,22 @@ async function phoneTick() {
   // Nothing to decide: with on-demand off the adapter is always open, and
   // without the helper or a learned address there is nobody to look for.
   if (!phoneNear || !onDemand || !phoneBtMac || !phoneHelperPresent()) {
+    schedulePhoneProbe(PHONE_POLL_ACTIVE_MS)
+    return
+  }
+  // A phone in a session is proof enough that it is in the car, so keep the
+  // lease on that and leave the phone's radio alone. Once CarPlay is up the
+  // iPhone hands its link to the adapter over to Wi-Fi, often stops answering
+  // these calls at all (2026-11-13: several "absent" probes mid-drive with the
+  // picture fine), and Apple's guidance for head units is no Bluetooth paging
+  // during a session. The lease still matters here: it is what keeps CarPlay
+  // running while the browser is hidden behind the map.
+  if (plugged) {
+    phone.sightings++
+    const wasHeld = phoneLeaseUntil > Date.now()
+    phoneLeaseUntil = Date.now() + PHONE_LEASE_MS
+    notePhoneState('near', { via: 'session' })
+    if (!wasHeld) syncDemand('phone_session')
     schedulePhoneProbe(PHONE_POLL_ACTIVE_MS)
     return
   }

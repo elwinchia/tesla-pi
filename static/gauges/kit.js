@@ -290,8 +290,9 @@ export class GaugeStyle {
   // Each style sets its own: key, name, blurb, view { w, h }. Every style
   // has a day and a night look: the svg carries data-theme="day" | "night"
   // (the page's theme), and a style's CSS keys its day colours off
-  // .gs-<key>[data-theme=day]. In day it sits on the Tesla screen's floor
-  // grey (--dash-a in rev-gauge.css), at night on black.
+  // .gs-<key>[data-theme=day]. In day it sits on #ededee, the background of
+  // Tesla's light-theme visualisation (--dash-a in rev-gauge.css), at night
+  // on black.
   static meta = { key: 'base', name: 'Base', blurb: '', view: { w: 1000, h: 400 } }
 
   constructor(host, { scale, theme = () => 'night' } = {}) {

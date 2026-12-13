@@ -2,11 +2,13 @@
    (static/gauges/segment.js): colours for day and html.night. Shared by
    rev.html and the dock under CarPlay on index.html. The other styles
    carry their own CSS inside their SVG (GaugeStyle.css), with a day look
-   keyed off the svg's data-theme. In day every style sits on the floor
-   grey of Tesla's own screen (#d6d7d6, its light theme's floor under the
-   car); at night on plain black. */
+   keyed off the svg's data-theme. In day every style sits on #ededee, the
+   background of Tesla's own light-theme visualisation (measured from
+   in-car photos against the car's screen beside the dock, white-balanced
+   on the band's own known colour: #d6d7d6 read 241, #f1f1f2 read 237); at
+   night on plain black. */
 :root {
-  --dash-a: #d6d7d6; --dash-b: #d6d7d6; --dash-line: rgba(0,0,0,0.06);
+  --dash-a: #ededee; --dash-b: #ededee; --dash-line: rgba(0,0,0,0.06);
   --rv-num: #3d4148; --rv-dot: #9aa0a8; --rv-red: #e03131; --rv-glow-op: 0.16;
   --rv-chip-bg: #ffffff; --rv-chip-line: rgba(0,0,0,0.12); --rv-chip-text: #d9480f;
   --rv-bar-off: #c2c4c6; --rv-cap: #6b7079; --rv-pill-line: #f08c00; --rv-bloom-op: 0.55;

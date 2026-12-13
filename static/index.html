@@ -24,6 +24,10 @@
   <style>
   /* ─────────────────────────  TOKENS  ───────────────────────── */
   :root {
+    /* The floor grey of the Tesla's own light-theme screen, measured in the
+       car; CarPlay floats on it in day. Same value as --dash-a in
+       rev-gauge.css (the dash band), which this page loads only with the dash. */
+    --cp-floor: #ededee;
     --mcu-bg: #f4f4f1;
     --mcu-surface: #fbfbf9;
     --mcu-surface-hi: #ffffff;
@@ -151,6 +155,36 @@
     background: radial-gradient(120% 90% at 50% 38%, var(--dash-a) 0%, var(--dash-b) 100%);
   }
   #carplay-dock.rv-dock.rv-dark { background: radial-gradient(120% 90% at 50% 38%, #121a26 0%, #070a10 100%); }
+  /* Day: CarPlay floats on the Tesla's own floor grey (--cp-floor), in
+     full screen and in wide over the light dash.
+     - The stage behind the video takes the floor colour, so the corners
+       outside the squircle clip (#player) and, in full screen, the bars
+       beside the video match the car's screen, not the page's warm white.
+     - A soft shadow under the video. It is a static layer behind the canvas
+       (::after, z-index -1 inside the isolated stage), not a filter on the
+       canvas, so the car's GPU does not re-blur it on every video frame.
+       It is sized like the canvas (which fits the viewport at the video's
+       ratio, --cp-ar, set by JS, centred), since in full screen the video
+       can be narrower than the stage. The stage is already position:
+       relative and paints after the dock, so in wide the shadow falls over
+       the band's top edge. isolation (not a z-index) keeps the stage in its
+       old place among later overlays. */
+  html:not(.night)[data-aspect="full"] #route-carplay { background: var(--cp-floor); min-height: 100vh; }
+  html:not(.night)[data-aspect="full"] #carplay-stage,
+  html:not(.night) #route-carplay:has(#carplay-dock.rv-dock:not(.rv-dark)) #carplay-stage {
+    background: var(--cp-floor);
+    isolation: isolate;
+  }
+  html:not(.night)[data-aspect="full"] #carplay-stage::after,
+  html:not(.night) #route-carplay:has(#carplay-dock.rv-dock:not(.rv-dark)) #carplay-stage::after {
+    content: ""; position: absolute; top: 0; left: 50%; z-index: -1; pointer-events: none;
+    width: min(100vw, 100vh * var(--cp-ar, 1.2834)); aspect-ratio: var(--cp-ar, 1.2834);
+    transform: translateX(-50%);
+    /* ≈ the squircle's visual radius (SQUIRCLE_RADIUS, ~3.6 % of the width,
+       plus its smoothing); % radii follow the box in both aspects. */
+    border-radius: 4.5% / calc(4.5% * var(--cp-ar, 1.2834));
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.16), 0 1px 4px rgba(0, 0, 0, 0.10);
+  }
   /* The engine sound's settings (rev.html?embed=1) in a sheet over CarPlay,
      so changing car or gauge style does not leave the page and drop CarPlay. */
   #rev-sheet {
@@ -486,6 +520,21 @@
   }
   #overlay-exit:hover { color: var(--mcu-text); border-color: var(--mcu-stroke-hi); }
   #overlay-exit:active { background: var(--mcu-surface-hi); }
+  #overlay-replug {
+    appearance: none;
+    margin-left: auto;
+    background: var(--mcu-surface-hi);
+    color: var(--mcu-text);
+    border: 1px solid var(--mcu-stroke-hi);
+    border-radius: var(--mcu-radius-md);
+    padding: 10px 18px;
+    font: 500 14px -apple-system, system-ui, sans-serif;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  }
+  #overlay-replug[hidden] { display: none; }
+  #overlay-replug:active { background: var(--mcu-stroke); }
+  #overlay-replug:disabled { opacity: 0.5; cursor: default; }
   @media (max-width: 720px) {
     .overlay-steps { grid-template-columns: repeat(2, 1fr); gap: 14px 12px; }
     .status-overlay-card { padding: 22px 22px; }
@@ -1667,7 +1716,17 @@
   [data-route="launcher"] #status-overlay,
   [data-route="settings"] #status-overlay,
   [data-route="monitor"]  #status-overlay { display: none; }
-  </style>
+    .cps-sc-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 4px 0 2px; }
+  .cps-sc { padding: 14px 6px; border-radius: 10px; border: 1px solid rgba(127,127,127,.35);
+            background: rgba(127,127,127,.12); color: inherit; font: inherit; font-size: 15px; }
+  .cps-sc:active { background: rgba(127,127,127,.32); }
+  .cps-sc.sent { outline: 2px solid #2f9e5a; }
+  .cert-meta-row[hidden] { display: none; }
+  .gesture-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 8px 16px; align-items: center; }
+  .gesture-grid .g-label { font: 400 15px -apple-system, system-ui, sans-serif; }
+  .gesture-grid .ap-select-wrap select { padding-top: 9px; padding-bottom: 9px; }
+  .cps-note { margin: 10px 0 0; font-size: 13px; color: var(--mcu-text-dim); }
+</style>
   <body>
     <svg width="0" height="0" style="position:absolute" aria-hidden="true">
       <symbol id="i-chev-left" viewBox="0 0 24 24">
@@ -1803,6 +1862,10 @@
               <svg width="16" height="16" aria-hidden="true"><use href="#i-chev-left"/></svg>
               Launcher
             </button>
+            <!-- Same as unplugging the adapter and plugging it back in (a 3 s USB
+                 power cut). Shown only while we wait on the phone; see
+                 setHeadline() and requestManualReplug() in index.js. -->
+            <button id="overlay-replug" type="button" hidden>Restart adapter</button>
           </div>
         </div>
       </div>
@@ -2253,6 +2316,29 @@
                 </button>
               </div>
             </div>
+            <!-- Gestures on the CarPlay screen. 1-2 finger touches always go to
+                 the iPhone; 3 and 4 finger taps and swipes do what is picked here
+                 (GESTURE_SLOTS / GESTURE_ACTIONS). Saved in this browser only. -->
+            <div class="set-row" data-search="gesture gestures swipe fingers tap three four 3 4 shortcut maps music siri play pause next track">
+              <div class="set-row-label">
+                Gestures
+                <button type="button" class="set-info" data-set-info
+                        aria-haspopup="dialog" aria-label="About gestures">
+                  <svg width="17" height="17" aria-hidden="true"><use href="#i-info"/></svg>
+                </button>
+              </div>
+              <p class="set-row-sub set-info-body" hidden>
+                On the CarPlay screen, one and two fingers always control CarPlay itself.
+                Three and four fingers together do what you pick here: tap with them, or
+                swipe them across the screen. One gesture always goes back to the Home
+                page, because while CarPlay is showing there is no other button for it.
+              </p>
+              <div class="set-row-control">
+                <div class="gesture-grid" id="gesture-grid"></div>
+                <p class="ap-hint" id="gesture-msg" hidden></p>
+                <button type="button" class="ap-ghost-btn" id="gesture-reset" style="margin-top:12px">Reset to defaults</button>
+              </div>
+            </div>
             <div class="set-row" data-search="fps frames per second bandwidth video smooth frame rate">
               <div class="set-row-label">Frame rate</div>
               <div class="set-row-control">
@@ -2682,6 +2768,57 @@
             <div class="cert-meta-row"><span class="k">Traffic</span><span class="v" id="t-apthru">—</span></div>
           </div>
           <p class="cert-paragraph" id="gps-note" hidden></p>
+        </section>
+
+        <!-- What CarPlay is doing, as the adapter reports it (carplay-state.js
+             on the Pi): navigation and the next turn, the call, who is talking,
+             the app playing audio. There is no "which app is on screen"
+             message; "Last opened" is the shortcut we sent, not a reading. -->
+        <section class="card" id="cps-card">
+          <div class="card-head">
+            <h3>CarPlay now</h3>
+            <span class="card-aside" id="cps-aside">from the adapter</span>
+          </div>
+          <div class="cert-meta">
+            <div class="cert-meta-row" data-cps-kind="nav" hidden><span class="k">Navigating</span><span class="v" id="cps-nav">—</span></div>
+            <div class="cert-meta-row" data-cps-kind="nav" hidden><span class="k">Next turn</span><span class="v" id="cps-turn">—</span></div>
+            <div class="cert-meta-row" data-cps-kind="nav" hidden><span class="k">Road</span><span class="v" id="cps-road">—</span></div>
+            <div class="cert-meta-row" data-cps-kind="nav" hidden><span class="k">To destination</span><span class="v" id="cps-dest">—</span></div>
+            <div class="cert-meta-row" data-cps-kind="call" hidden><span class="k">Call</span><span class="v" id="cps-call">—</span></div>
+            <div class="cert-meta-row" data-cps-kind="voice" hidden><span class="k">Talking</span><span class="v" id="cps-voice">—</span></div>
+            <div class="cert-meta-row" data-cps-kind="audioApp" hidden><span class="k">Audio from</span><span class="v" id="cps-app">—</span></div>
+            <div class="cert-meta-row"><span class="k">Last opened</span><span class="v" id="cps-last">—</span></div>
+          </div>
+          <p class="cps-note" id="cps-none" hidden>Your adapter has not sent song, navigation or call details.
+            Rows for them appear here if it ever does.</p>
+        </section>
+
+        <!-- Shortcuts we can send to CarPlay (SHORTCUTS in carplay-state.js).
+             A test panel: which of these the adapter's firmware honours is not
+             known yet. Each tap is logged on the Pi as carplay_shortcut. -->
+        <section class="card" id="cps-shortcuts">
+          <div class="card-head">
+            <h3>CarPlay shortcuts (test)</h3>
+            <span class="card-aside" id="cps-sc-aside">tap one, watch CarPlay</span>
+          </div>
+          <div class="cps-sc-grid">
+            <button type="button" class="cps-sc" data-sc="maps">Maps</button>
+            <button type="button" class="cps-sc" data-sc="music">Music</button>
+            <button type="button" class="cps-sc" data-sc="nowPlaying">Now Playing</button>
+            <button type="button" class="cps-sc" data-sc="phone">Phone</button>
+            <button type="button" class="cps-sc" data-sc-hold="siri">Siri (hold)</button>
+            <button type="button" class="cps-sc" data-sc="answer">Answer</button>
+            <button type="button" class="cps-sc" data-sc="hangUp">Hang up</button>
+            <button type="button" class="cps-sc" data-sc="musicHome">Music home</button>
+            <button type="button" class="cps-sc" data-sc="left">◀ Left</button>
+            <button type="button" class="cps-sc" data-sc="right">Right ▶</button>
+            <button type="button" class="cps-sc" data-sc="dpadUp">▲ Up</button>
+            <button type="button" class="cps-sc" data-sc="dpadDown">▼ Down</button>
+            <button type="button" class="cps-sc" data-sc-press="select">Select</button>
+            <button type="button" class="cps-sc" data-sc="back">Back</button>
+            <button type="button" class="cps-sc" data-sc="knobLeft">Knob ◀ (turn left)</button>
+            <button type="button" class="cps-sc" data-sc="knobRight">Knob ▶ (turn right)</button>
+          </div>
         </section>
 
         <!-- Derived entirely from the fixes above, so it costs no Bluetooth
@@ -3136,11 +3273,29 @@
 
   const host = window.location.hostname + ':' + window.location.port;
   const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+  // Latency probe (?probe=1): the Pi stamps each frame for this page only, and
+  // latency-page.js shows and reports where the time goes. docs/latency-probe.md.
+  const LAT_PROBE = new URLSearchParams(location.search).get('probe') === '1';
+  let latPage = null;
+  // Stamp layout from latency-core.js: 'LATP' u32, seq u32, tUsb f64, tSend f64.
+  const LAT_MAGIC = 0x5054414c, LAT_LEN = 24;
+  function latSplit(u8) {
+    if (u8.byteLength < LAT_LEN) return null;
+    const dv = new DataView(u8.buffer, u8.byteOffset, LAT_LEN);
+    if (dv.getUint32(0, true) !== LAT_MAGIC) return null;
+    return {
+      lat: { seq: dv.getUint32(4, true), tUsb: dv.getFloat64(8, true), tSend: dv.getFloat64(16, true),
+             rx: performance.timeOrigin + performance.now() },
+      data: u8.subarray(LAT_LEN),
+    };
+  }
 
   const player = document.getElementById('player');
   player.width = window.innerWidth;
   player.height = player.width * carplayHeight / carplayWidth;
   player.style.aspectRatio = carplayWidth + ' / ' + carplayHeight;
+  // The shadow layer behind the video is sized at the same ratio (CSS above).
+  document.getElementById('carplay-stage').style.setProperty('--cp-ar', String(carplayWidth / carplayHeight));
   let canvas = player.transferControlToOffscreen();
   const worker = new Worker("./worker.js");
   worker.addEventListener("message", (ev) => {
@@ -3151,6 +3306,7 @@
       hideOverlay();
       return;
     }
+    if (m && m.kind === 'latFrames') return;   // latency-page.js listens for these
     if (m && m.kind === 'decodeError') {
       // The decoder rejecting the stream is the one failure that used to look
       // like success: bytes kept arriving, so the overlay hid, and the canvas
@@ -3243,6 +3399,15 @@
   // waits instead of closing the page (2026-11-12 08:32: CarPlay was back 40 s
   // later, but the page had been closed and stayed closed for 40 minutes).
   let phoneWifiDown = false;
+  // The Pi's "did the phone come back after a restart" watch (index.js,
+  // expectPhoneBack): 'cycling' while it re-plugs the adapter, 'ask' when the
+  // phone still did not return and only the phone can fix it. null otherwise.
+  let phoneBackState = null;
+  // "Restart adapter": when the driver last tapped it (for the 30 s lockout and
+  // the card's wording while the cut runs), and why the Pi last refused one.
+  const REPLUG_LOCK_MS = 30000;
+  let replugTappedAt = 0;
+  let replugRefused = null;
   let pollTimer = null;
 
   function showOverlay(reason) {
@@ -3318,7 +3483,36 @@
         : 'pending';
     }
   }
+  // Offered only while we are waiting on the phone: the adapter is up with no
+  // phone, the phone dropped its Wi-Fi, or phoneBack gave up and asked. Not
+  // while a cut is already running, and locked for 30 s after a tap.
+  const replugBtn = document.getElementById('overlay-replug');
+  let replugUnlockTimer = null;
+  function renderReplug() {
+    const offered = wsState.control === 'open' && phoneBackState !== 'cycling' && !videoDecodeError
+      && (phoneBackState === 'ask' || carplayState === 'unplugged'
+          || (carplayState === 'plugged' && phoneWifiDown));
+    replugBtn.hidden = !offered;
+    const lockedFor = REPLUG_LOCK_MS - (Date.now() - replugTappedAt);
+    replugBtn.disabled = lockedFor > 0 || replugRefused === 'no_helper';
+    replugBtn.textContent = replugRefused === 'no_helper' ? 'Restart not installed'
+      : lockedFor > 0 ? 'Restarting…' : 'Restart adapter';
+    if (lockedFor > 0 && !replugUnlockTimer) {
+      replugUnlockTimer = setTimeout(() => { replugUnlockTimer = null; setHeadline(); }, lockedFor + 50);
+    }
+  }
+  replugBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (replugBtn.disabled) return;
+    replugTappedAt = Date.now();
+    replugRefused = null;
+    console.log('restart adapter: tapped');
+    try { control.send(JSON.stringify({ type: 'restartAdapter' })); } catch (err) { replugTappedAt = 0; }
+    setHeadline();
+  });
+
   function setHeadline() {
+    renderReplug();
     const h = document.getElementById('status-headline');
     const t = document.getElementById('status-headline-text');
     const s = document.getElementById('status-headline-sub');
@@ -3341,6 +3535,18 @@
       t.textContent = dropped ? 'Reconnecting…' : 'Connecting…';
       s.textContent = dropped ? 'Trying again automatically.' : 'This usually takes a few seconds.';
       setSteps(0, dropped ? 'link' : null, 'error');
+    } else if (phoneBackState === 'cycling') {
+      h.classList.add('warn');
+      t.textContent = 'Restarting the adapter…';
+      s.textContent = Date.now() - replugTappedAt < 60000
+        ? 'Like unplugging it and plugging it back in. About 20 seconds.'
+        : 'Your iPhone did not come back after the restart, so the adapter is being re-plugged automatically. About 20 seconds.';
+      setSteps(1, null);
+    } else if (phoneBackState === 'ask') {
+      h.classList.add('err');
+      t.textContent = 'Your iPhone did not reconnect';
+      s.textContent = 'On the iPhone, turn Wi-Fi off and on in Control Centre. CarPlay comes back by itself once the phone rejoins.';
+      setSteps(2, 'phone', 'attention');
     } else if (carplayState === 'standby') {
       // Not a fault: the adapter is deliberately closed while no page is open,
       // so your phone keeps its own Wi-Fi. Opening this page is what wakes it,
@@ -3357,7 +3563,7 @@
     } else if (carplayState === 'unplugged') {
       h.classList.add('warn');
       t.textContent = 'Waiting for your phone';
-      s.textContent = 'Connect your phone to start CarPlay.';
+      s.textContent = 'Connect your phone to start CarPlay. Not connecting? Tap Restart adapter.';
       setSteps(2, 'phone', 'attention');
     } else if (carplayState === 'plugged' && phoneWifiDown) {
       h.classList.add('warn');
@@ -3803,6 +4009,81 @@
   {
     const b = document.getElementById('trip-reset');
     if (b) b.addEventListener('click', resetTrip);
+  }
+
+  // ── CarPlay now (carplay-state.js on the Pi) ─────────────────────────────
+  // The latest state is also on window.carplayState and announced as a
+  // 'carplaystate' event, so the dash and launcher can adapt to it later.
+  // Maneuver names: the first entries of Apple's route-guidance maneuver list
+  // as the adapter docs give it (0-53). To be confirmed against the phone on
+  // the first navigated drive; until then the number is always shown too.
+  const MANEUVER_NAMES = ['no turn', 'left', 'right', 'straight on', 'U-turn', 'follow the road',
+    'enter roundabout', 'exit roundabout', 'off ramp', 'on ramp', 'end of navigation', 'start route',
+    'arrive', 'keep left', 'keep right'];
+  let cpState = null;
+  const fmtDist = (m) => m == null ? '—' : m < 1000 ? Math.round(m / 10) * 10 + ' m' : (m / 1000).toFixed(m < 10000 ? 1 : 0) + ' km';
+  const fmtMins = (sec) => sec == null ? '' : sec < 60 ? '<1 min' : Math.round(sec / 60) + ' min';
+  function renderCarplayState() {
+    const st = cpState;
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    // Show only the rows this adapter has ever filled (state.seen, kept on the
+    // Pi for as long as the server runs). Firmware 2024.01.19 fills none.
+    const seen = (st && st.seen) || {};
+    for (const row of document.querySelectorAll('#cps-card [data-cps-kind]')) row.hidden = !seen[row.dataset.cpsKind];
+    const none = document.getElementById('cps-none');
+    if (none) none.hidden = !st || !!(seen.nav || seen.call || seen.voice || seen.audioApp);
+    if (!st) { ['cps-nav', 'cps-turn', 'cps-road', 'cps-dest', 'cps-call', 'cps-voice', 'cps-app', 'cps-last'].forEach((id) => set(id, '—')); return; }
+    const n = st.nav;
+    set('cps-nav', n ? 'Yes' + (n.app ? ' · ' + n.app : '') : 'No');
+    if (n && n.maneuver != null) {
+      const name = MANEUVER_NAMES[n.maneuver];
+      set('cps-turn', fmtDist(n.distanceToTurnM) + ' · ' + (name ? name + ' ' : '') + '(type ' + n.maneuver + ')'
+        + (n.roundaboutExit ? ' · exit ' + n.roundaboutExit : ''));
+    } else set('cps-turn', n && n.distanceToTurnM != null ? fmtDist(n.distanceToTurnM) : '—');
+    set('cps-road', n && n.roadName ? n.roadName : '—');
+    if (n && (n.distanceToDestM != null || n.timeToDestS != null)) {
+      // Time left is a countdown from when the Pi heard it; the two clocks
+      // differ, so count down from when this page heard it instead.
+      const left = n.timeToDestS != null ? Math.max(0, n.timeToDestS - (Date.now() - (n._heardAt || Date.now())) / 1000) : null;
+      set('cps-dest', [fmtDist(n.distanceToDestM), fmtMins(left), n.destination || ''].filter(Boolean).join(' · '));
+    } else set('cps-dest', '—');
+    const c = st.call;
+    set('cps-call', c ? c.status + (c.direction ? ' · ' + c.direction : '') + (c.name ? ' · ' + c.name : '') : 'None');
+    const v = st.voice || {};
+    set('cps-voice', [v.siri && 'Siri', v.navPrompt && 'Navigation voice', v.call && 'Call audio'].filter(Boolean).join(', ') || 'Nobody');
+    set('cps-app', st.audioApp || '—');
+    const l = st.lastShortcut;
+    set('cps-last', l && l.app ? l.app + ' · ' + new Date(l.at).toLocaleTimeString() : '—');
+  }
+  function onCarplayState(state) {
+    if (state && state.nav && state.nav.timeToDestS != null) state.nav._heardAt = Date.now();
+    cpState = state || null;
+    window.carplayState = cpState;
+    try { window.dispatchEvent(new CustomEvent('carplaystate', { detail: cpState })); } catch (e) {}
+    renderCarplayState();
+  }
+  setInterval(() => { if (cpState && cpState.nav) renderCarplayState(); }, 5000);
+
+  // Shortcut test panel. Plain taps send one command; "Siri (hold)" sends
+  // press on finger down and release on finger up, like the wheel button;
+  // "Select" sends press then release.
+  {
+    const sendSc = (name) => { try { control.send(JSON.stringify({ type: 'carplayShortcut', name })); } catch (e) {} };
+    const flash = (b) => { b.classList.add('sent'); setTimeout(() => b.classList.remove('sent'), 400); };
+    for (const b of document.querySelectorAll('#cps-shortcuts [data-sc]')) {
+      b.addEventListener('click', () => { sendSc(b.dataset.sc); flash(b); });
+    }
+    for (const b of document.querySelectorAll('#cps-shortcuts [data-sc-press]')) {
+      b.addEventListener('click', () => { sendSc('selectDown'); setTimeout(() => sendSc('selectUp'), 120); flash(b); });
+    }
+    for (const b of document.querySelectorAll('#cps-shortcuts [data-sc-hold]')) {
+      let down = false;
+      const up = () => { if (!down) return; down = false; sendSc('siriUp'); };
+      b.addEventListener('pointerdown', () => { down = true; sendSc('siriDown'); flash(b); });
+      b.addEventListener('pointerup', up);
+      b.addEventListener('pointercancel', up);
+      b.addEventListener('pointerleave', up);
+    }
   }
 
   // ── Motion sensor (a probe) ──────────────────────────────────────────────
@@ -6657,6 +6938,9 @@
     onMessage: (ev) => {
       const msg = JSON.parse(ev.data);
       switch (msg.type) {
+        case 'latPong':
+          if (latPage) latPage.onPong(msg);
+          break;
         case 'statusReq':
           noteWidePhase(msg.data);
           switch (msg.data) {
@@ -6669,6 +6953,25 @@
             case 'starting':  carplayState = msg.data; phoneKind = null; renderAaTile(); showOverlay(msg.data); break;
             default: console.log('Unknown statusReq data: ' + msg.data);
           }
+          break;
+        case 'carplayState':
+          onCarplayState(msg.state);
+          break;
+        case 'phoneBack':
+          phoneBackState = msg.state || null;
+          console.log('phone back watch: ' + (phoneBackState || 'clear'));
+          if (phoneBackState) showOverlay('phone-back-' + phoneBackState);
+          setHeadline();
+          break;
+        case 'adapterReplug':
+          // The Pi's answer to a tap. A refusal unlocks the button again
+          // (except 'too_soon'/'cycling': one cut is already on its way).
+          console.log('restart adapter: ' + (msg.ok ? 'accepted' : 'refused (' + msg.why + ')'));
+          if (!msg.ok) {
+            replugRefused = msg.why || 'refused';
+            if (msg.why === 'no_helper' || msg.why === 'busy') replugTappedAt = 0;
+          }
+          setHeadline();
           break;
         case 'phoneWifi':
           phoneWifiDown = !!msg.down;
@@ -6838,8 +7141,13 @@
   initNightMode();
   initShowFps();
   initRev();
+  if (LAT_PROBE) {
+    import('./latency-page.js')
+      .then((m) => { latPage = m.startLatencyProbe({ send: (x) => control.send(x), worker }); })
+      .catch((e) => console.error('latency probe failed to load: ' + (e && e.message)));
+  }
 
-  const video = connect('/video', {
+  const video = connect(LAT_PROBE ? '/video?probe=1' : '/video', {
     binary: true,
     onOpen: () => {
       wsState.video = 'open';
@@ -6853,12 +7161,17 @@
     },
     onClose: () => { wsState.video = 'closed'; showOverlay('video-ws-close'); },
     onMessage: (ev) => {
-      const data = new Uint8Array(ev.data);
+      let data = new Uint8Array(ev.data);
+      let lat;
+      if (LAT_PROBE) {
+        const st = latSplit(data);
+        if (st) { data = st.data; lat = st.lat; }
+      }
       if (canvas) {
-        worker.postMessage({ canvas, data }, [canvas, data.buffer]);
+        worker.postMessage({ canvas, data, lat }, [canvas, data.buffer]);
         canvas = null;
       } else {
-        worker.postMessage({ data }, [data.buffer]);
+        worker.postMessage({ data, lat }, [data.buffer]);
       }
       fpsFrameCount++;
       lastVideoFrameAt = Date.now();
@@ -6925,6 +7238,7 @@
     const data = packTouches();
     if (!data.length) return;
     control.send(JSON.stringify({ type: 'multitouch', data }));
+    if (latPage) latPage.touchSent();
     // Demote any Down → Move so subsequent idle frames don't re-trigger Down.
     // Uncommitted slots keep their pending Down — it hasn't been sent yet.
     for (const s of slots.values()) if (s.committed && s.action === T_DOWN) s.action = T_MOVE;
@@ -6936,7 +7250,8 @@
     requestAnimationFrame(() => { multiScheduled = false; sendMultiNow(); });
   }
 
-  // 3-finger gestures = media controls; 4-finger gestures = system controls.
+  // 3- and 4-finger taps and swipes run what Settings → CarPlay → Gestures
+  // picks (runGesture); the defaults are media on 3 fingers, pages on 4.
   // 1-2 finger touches are forwarded to iOS unchanged.
   const GESTURE_MIN_FINGERS = 3;
   const GESTURE_MIN_PX = 80;
@@ -7034,16 +7349,8 @@
         gestureFingerCount = 0;
         const horizontal = Math.abs(deltaX) > Math.abs(deltaY);
         const big = Math.max(Math.abs(deltaX), Math.abs(deltaY)) > GESTURE_MIN_PX;
-        if (fingers >= 4) {
-          if (big && horizontal) switchApp(deltaX > 0 ? 1 : -1);
-          else if (big && deltaY > 0) cycleNightOverride();
-          else if (big)               goRoute('launcher');
-        } else {
-          if (!big)                   sendMediaKey('playOrPause');
-          else if (horizontal)        sendMediaKey(deltaX > 0 ? 'next' : 'prev');
-          else if (deltaY < 0)        sendMediaKey('siri');
-          else                        sendMediaKey('home');
-        }
+        const dir = !big ? 'tap' : horizontal ? (deltaX > 0 ? 'right' : 'left') : (deltaY < 0 ? 'up' : 'down');
+        runGesture((fingers >= 4 ? '4' : '3') + dir);
       }
       return;
     }
@@ -7093,6 +7400,107 @@
     control.send(JSON.stringify({ type: 'mediaKey', key }));
     showGestureToast(MEDIA_KEY_LABELS[key] || key);
   }
+
+  // ---- Gestures (Settings → CarPlay → Gestures) ------------------------------
+  // The defaults are what the gestures did before they were configurable.
+  // Only actions known to work on the adapter are offered: the media keys,
+  // and the four app shortcuts verified in the car on 2026-12-11.
+  const GESTURE_SLOTS = [
+    ['3tap', '3 fingers · tap', 'playOrPause'],
+    ['3left', '3 fingers · swipe left', 'prev'],
+    ['3right', '3 fingers · swipe right', 'next'],
+    ['3up', '3 fingers · swipe up', 'siri'],
+    ['3down', '3 fingers · swipe down', 'cpHome'],
+    ['4tap', '4 fingers · tap', 'none'],
+    ['4left', '4 fingers · swipe left', 'pagePrev'],
+    ['4right', '4 fingers · swipe right', 'pageNext'],
+    ['4up', '4 fingers · swipe up', 'launcher'],
+    ['4down', '4 fingers · swipe down', 'dayNight'],
+  ];
+  const GESTURE_ACTIONS = [
+    ['Media', [['playOrPause', 'Play / pause'], ['next', 'Next track'], ['prev', 'Previous track']]],
+    ['CarPlay', [['siri', 'Siri'], ['cpHome', 'CarPlay home screen'], ['maps', 'Open Maps'],
+      ['music', 'Open Music'], ['nowPlaying', 'Open Now Playing'], ['phone', 'Open Phone']]],
+    ['This page', [['launcher', 'Go to the Home page'], ['pageNext', 'Next page'], ['pagePrev', 'Previous page'],
+      ['dayNight', 'Switch day / night']]],
+    ['', [['none', 'Nothing']]],
+  ];
+  const GESTURE_KEY = 'carplayGestures';
+  const GESTURE_ACTION_IDS = new Set(GESTURE_ACTIONS.flatMap(([, list]) => list.map(([id]) => id)));
+  const SHORTCUT_LABELS = { maps: 'Maps', music: 'Music', nowPlaying: 'Now Playing', phone: 'Phone' };
+  function gestureMap() {
+    const out = Object.fromEntries(GESTURE_SLOTS.map(([id, , def]) => [id, def]));
+    try {
+      const saved = JSON.parse(lsGet(GESTURE_KEY) || '{}');
+      for (const [k, v] of Object.entries(saved)) if (k in out && GESTURE_ACTION_IDS.has(v)) out[k] = v;
+    } catch {}
+    // Never strand the driver in CarPlay: some gesture always leads Home.
+    if (!Object.values(out).includes('launcher')) out['4up'] = 'launcher';
+    return out;
+  }
+  function runGesture(slot) {
+    const action = gestureMap()[slot] || 'none';
+    if (action === 'none') return;
+    if (['playOrPause', 'next', 'prev', 'siri'].includes(action)) return sendMediaKey(action);
+    if (action === 'cpHome') return sendMediaKey('home');
+    if (SHORTCUT_LABELS[action]) {
+      control.send(JSON.stringify({ type: 'carplayShortcut', name: action }));
+      return showGestureToast(SHORTCUT_LABELS[action]);
+    }
+    if (action === 'launcher') return goRoute('launcher');
+    if (action === 'pageNext') return switchApp(1);
+    if (action === 'pagePrev') return switchApp(-1);
+    if (action === 'dayNight') return cycleNightOverride();
+  }
+  function renderGestureSettings() {
+    const grid = document.getElementById('gesture-grid');
+    if (!grid) return;
+    const map = gestureMap();
+    grid.textContent = '';
+    for (const [id, label] of GESTURE_SLOTS) {
+      const l = document.createElement('div');
+      l.className = 'g-label'; l.textContent = label; l.id = 'g-label-' + id;
+      const wrap = document.createElement('div');
+      wrap.className = 'ap-select-wrap';
+      const sel = document.createElement('select');
+      sel.dataset.gesture = id;
+      sel.setAttribute('aria-labelledby', l.id);
+      for (const [group, list] of GESTURE_ACTIONS) {
+        const parent = group ? document.createElement('optgroup') : sel;
+        if (group) { parent.label = group; sel.appendChild(parent); }
+        for (const [aid, alabel] of list) {
+          const o = document.createElement('option');
+          o.value = aid; o.textContent = alabel;
+          parent.appendChild(o);
+        }
+      }
+      sel.value = map[id];
+      sel.addEventListener('change', () => saveGesture(id, sel.value));
+      wrap.appendChild(sel);
+      grid.append(l, wrap);
+    }
+  }
+  function saveGesture(id, action) {
+    const msg = document.getElementById('gesture-msg');
+    const map = gestureMap();
+    map[id] = action;
+    if (!Object.values(map).includes('launcher')) {
+      msg.textContent = 'One gesture has to go to the Home page: while CarPlay is showing there is no other way back. Pick another gesture for it first.';
+      msg.classList.add('err'); msg.hidden = false;
+      renderGestureSettings();
+      return;
+    }
+    msg.hidden = true;
+    const defaults = Object.fromEntries(GESTURE_SLOTS.map(([gid, , def]) => [gid, def]));
+    const changed = Object.fromEntries(Object.entries(map).filter(([k, v]) => defaults[k] !== v));
+    lsSet(GESTURE_KEY, Object.keys(changed).length ? JSON.stringify(changed) : null);
+  }
+  renderGestureSettings();
+  document.getElementById('gesture-reset').addEventListener('click', () => {
+    lsSet(GESTURE_KEY, null);
+    document.getElementById('gesture-msg').hidden = true;
+    renderGestureSettings();
+  });
 
   function switchApp(dir) {
     const cur = APP_ROUTES.indexOf(currentRoute());
