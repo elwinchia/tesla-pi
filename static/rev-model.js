@@ -180,6 +180,23 @@ export function loadFromMotion(v, a, car = CARS[DEFAULT_CAR]) {
 // A virtual automatic. Each gear is described by the road speed it reaches
 // at redline, so a profile can be tall or short without wheel sizes and
 // final drives. rpm = speed * redline / gearTop.
+//
+// It shifts on where the car is going, not only on where the rpm is. At a
+// light load the upshift point and the downshift point of the next gear are
+// a km/h or two apart, so a steady 30 km/h with the foot wandering ±1.5 km/h
+// crossed both lines over and over: a down-up pair every few seconds. A
+// real automatic reads the trend. Speeding up, it shifts up; slowing down,
+// it shifts down; holding a speed, it holds the gear, and only drops one when
+// the engine would lug or the driver asks for power (kickdown). The trend is
+// the speed's slope over a second or two, so a noisy fix cannot flip it, and
+// a shift the other way waits REVERSE_MS after the last one.
+const TREND_TAU = 1.5 // s: how long the speed trend looks back
+const SPEEDING_UP = 0.5 // m/s^2: above this the car is pulling (0-50 km/h in 15 s is ~0.9)
+const SLOWING = -0.5 // m/s^2: below this it is slowing (a lift with regen is ~-1.5)
+const REVERSE_MS = 3000 // ms before a shift may undo the last one
+const DWELL_MS = 2000 // holding a speed, a shift's reason has to last this long
+const LUG = 0.8 // holding a speed, drop a gear only under this share of the downshift point (or near idle)
+const SETTLE = 1.15 // holding a speed, shift up only into a gear this far above where it would drop
 export class Gearbox {
   constructor(profile, mode = DEFAULT_MODE) {
     this.setProfile(profile)
@@ -189,6 +206,9 @@ export class Gearbox {
     this.lastShift = -Infinity
     this.shiftUntil = 0
     this.shiftDir = 0
+    this.trend = 0 // m/s^2, the speed's slope over ~TREND_TAU
+    this.lastV = null
+    this.want = { dir: 0, since: 0 } // a holding-speed shift waiting out DWELL_MS
   }
 
   setProfile(p) {
@@ -209,22 +229,52 @@ export class Gearbox {
     const pos = Math.max(0, load)
     const upAt = p.redline * lerp(m.upLow, m.upHigh, pos)
     const downAt = p.redline * m.down
-    const canShift = t - this.lastShift > 700
 
-    if (canShift) {
-      const r = this.rpmIn(this.gear, v)
-      if (this.gear < p.gears.length && r > upAt) {
-        this.shift(t, +1)
-      } else if (this.gear > 1) {
-        const lower = this.rpmIn(this.gear - 1, v)
-        // Never drop into a gear that would want to shift straight back up:
-        // the lower gear has to land well under the upshift point, or the box
-        // hunts between two gears for as long as the load holds.
-        const room = lower < upAt * 0.9
-        const kick = pos > m.kick && room
-        if ((r < downAt && room) || kick) this.shift(t, -1)
-      }
+    // The speed's trend, from the speed itself (it glides, so its slope is
+    // clean). A gap (parked, or a first step) starts it afresh.
+    if (this.lastV == null || dt <= 0 || dt > 0.5) this.trend = 0
+    else this.trend += ((v - this.lastV) / dt - this.trend) * (1 - Math.exp(-dt / TREND_TAU))
+    this.lastV = v
+    const speedingUp = this.trend > SPEEDING_UP, slowing = this.trend < SLOWING
+
+    const since = t - this.lastShift
+    const may = (dir) => since > (dir === -this.shiftDir ? REVERSE_MS : 700)
+    // Holding a speed, a shift waits until its reason has lasted DWELL_MS:
+    // a wander of the foot crosses a shift line for a second, not for two.
+    const held = (dir) => {
+      if (this.want.dir !== dir) this.want = { dir, since: t }
+      return t - this.want.since >= DWELL_MS
     }
+    let wanted = 0
+    const r = this.rpmIn(this.gear, v)
+    // Holding a speed, the next gear has to land clear of the downshift
+    // point, so the first dip in speed does not bring the old gear back.
+    // Not at all while slowing (the revs are falling anyway). The redline
+    // always gets its upshift.
+    const floor = Math.max(downAt * LUG, p.idle * 1.1) // holding a speed, lugging below this
+    const settles = speedingUp || (!slowing && this.gear < p.gears.length &&
+      this.rpmIn(this.gear + 1, v) > Math.max(downAt, floor) * SETTLE)
+    if (this.gear < p.gears.length && r > upAt && (settles || r > p.redline * 0.95)) {
+      wanted = +1
+      if (r > p.redline * 0.95 || ((speedingUp || held(+1)) && may(+1))) this.shift(t, +1)
+    } else if (this.gear > 1) {
+      const lower = this.rpmIn(this.gear - 1, v)
+      // Never drop into a gear that would want to shift straight back up:
+      // the lower gear has to land well under the upshift point, or the box
+      // hunts between two gears for as long as the load holds.
+      const room = lower < upAt * 0.9
+      // Kickdown wants the car to be pulling, so one noisy reading of load
+      // while cruising cannot drop a gear.
+      const kick = pos > m.kick && room && this.trend > 0
+      // Slowing: down at the downshift point. Holding a speed or pulling:
+      // only when the engine would lug.
+      const low = r < (slowing ? downAt : floor) && room
+      // Below idle is never held, however recent the last shift.
+      const stall = r < p.idle && room
+      if (low || kick || stall) wanted = -1
+      if (stall || ((kick || (low && (slowing || held(-1)))) && may(-1))) this.shift(t, -1)
+    }
+    if (wanted !== this.want.dir) this.want = { dir: 0, since: t }
 
     // Road rpm. Below the speed where first gear pulls idle, the clutch (or
     // converter) is slipping: rpm floats above idle with the throttle, which
@@ -274,6 +324,7 @@ export class Gearbox {
 
   shift(t, dir) {
     this.gear += dir
+    this.want = { dir: 0, since: t }
     this.lastShift = t
     this.shiftDir = dir
     this.shiftUntil = t + (dir > 0 ? 140 : 90)

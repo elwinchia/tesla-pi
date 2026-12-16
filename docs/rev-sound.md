@@ -92,6 +92,23 @@ tick went from 1.47 to 0.09 km/h. The cost is about 0.1–0.16 s more before
 a launch or a lift-off moves the pitch. The load still changes at the fix. The demo renders and the simulator use a
 1 Hz fix rate on purpose, so what you hear at a desk is what the car will do.
 
+The gearbox reads the speed's trend, not only the rpm (2026-12-16). At a
+light load the upshift point and the next gear's downshift point were a
+km/h or two apart, so holding a steady 30 km/h with the foot wandering
+±1.5 km/h crossed both lines: a downshift and an upshift every few seconds
+(the V12 in Normal shifted 57 times in five minutes). Now it works like a
+real automatic. The trend is the speed's slope over about 1.5 s. Speeding up
+(over 0.5 m/s²), it shifts up at the usual points. Slowing (under
+-0.5 m/s²), it shifts down at the usual points and never up. Holding a
+speed, it keeps its gear: it drops one only when the engine would lug,
+shifts up only into a gear that lands clear of where it would drop, and
+waits until either reason has lasted 2 s. Kickdown needs the car to be
+pulling, and a shift that undoes the last one waits 3 s. The redline and
+idle still shift at once. In the same simulation, with ±1–1.5 km/h of
+wander, every engine and mode settles into one gear from 20 to 100 km/h
+and holds it. Surging traffic (±4.5 km/h every 8 s) still shifts, because
+the car really is speeding up and slowing down.
+
 Ways to close the gap later, in order of effort:
 
 1. **Measure the Drive fix rate.** Status → Car → This trip shows it. If the
@@ -115,7 +132,7 @@ car GPS ─► SpeedTracker ─► v, a ─► loadFromMotion ─► load ─┐
 
 | File | What |
 |---|---|
-| `static/rev-model.js` | Pure model: `SpeedTracker` (fixes timed on arrival, never `pos.timestamp`, which the car does not keep as epoch time), `loadFromMotion`, `Gearbox` (a virtual automatic with load-dependent shift points, a kickdown, a short torque cut on upshift, and clutch slip at launch), `FreeRev` (parked revving with each engine's own bouncing limiter; in simulation mode it chases a finger instead of a throttle), and `SimCar`. |
+| `static/rev-model.js` | Pure model: `SpeedTracker` (fixes timed on arrival, never `pos.timestamp`, which the car does not keep as epoch time), `loadFromMotion`, `Gearbox` (a virtual automatic with load-dependent shift points that also reads the speed's trend, so it holds its gear at a steady speed, a kickdown, a short torque cut on upshift, and clutch slip at launch), `FreeRev` (parked revving with each engine's own bouncing limiter; in simulation mode it chases a finger instead of a throttle), and `SimCar`. |
 | `static/rev-profiles.js` | The Tesla (silent; its rev meter the motor's speed on one fixed ratio) and the ten engines (the jet a turbine: no gears, a spool and a governor): idle, redline, gearing and limiter for the model, and the numbers the fallback synthesiser uses (firing pattern, pipe resonances, pulse width, induction, pop rate, lope). |
 | `static/rev-sampler.js` | The loop player, run inside the same AudioWorklet: keeps every loop playing, pitches each to the engine's rpm (rpm ÷ the rpm it was rendered at, at most 3.2×), crossfades the two either side with equal power, crossfades the on-load and overrun layers by load, and the engine and exhaust groups by the Exhaust setting. |
 | `static/rev-cabin.js` | The cabin: the engine as the driver hears it, through the car's body. A low shelf at 110 Hz (the body's boom: +3 dB, +8 dB under full load), a high shelf from 650 Hz (−11 dB on overrun and at idle, −6 dB under full load) and a low-pass at 3.2 kHz; high in the revs the shelf and the low-pass open up (to −1.5 dB and 10 kHz at the redline under load) so the scream gets through. Run in the worklet after the voice and over the start and stop clips. The "Heard from" setting turns it off ("Outside"). |
