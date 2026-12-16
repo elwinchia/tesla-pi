@@ -52,30 +52,46 @@ const lerp = (a, b, t) => a + (b - a) * t
 // and it estimates acceleration from a short regression rather than from two
 // points, because a single noisy fix would otherwise kick the load around.
 //
+// The speed it reports never jumps. A GPS speed is a few tenths of a km/h
+// off either way, so each fix lands a little above or below the line the
+// tracker was carrying on; jumping onto it put a step in the engine's pitch
+// once a second, plain to hear on a slow climb. Instead, at each fix the
+// output glides from where it is (speed and slope) onto the new line along a
+// cubic curve, over about one fix interval. The pitch stays smooth and the
+// error is gone by the next fix. The acceleration it reports (the engine's
+// load) is the measured one, so a lift-off is still heard at the next fix.
+//
 // Times are the caller's clock at arrival (ms). Never pos.timestamp: on the
 // car it is not epoch time and does not advance between fixes.
 export class SpeedTracker {
-  constructor({ window = 3500, maxExtrapolate = 1500, staleAfter = 4000 } = {}) {
+  constructor({ window = 3500, maxExtrapolate = 1500, staleAfter = 4000, blend = [300, 1000] } = {}) {
     this.window = window
     this.maxExtrapolate = maxExtrapolate
     this.staleAfter = staleAfter
+    this.blend = blend // ms: the glide onto a new fix, the fix interval within these bounds
     this.fixes = [] // { t, v }
     this.accel = 0
+    this.seg = null // the output curve: Hermite from (t0, v0, s0) to (t1, v1, s1), then the line
   }
 
-  reset() { this.fixes = []; this.accel = 0 }
+  reset() { this.fixes = []; this.accel = 0; this.seg = null }
 
   // speed in m/s, or null when the car did not report one (stationary or a
   // coarse fix). A null is treated as 0 only when we have nothing better:
   // the car reports null at a standstill, so that is the honest reading.
   push(t, speed) {
     const v = speed == null || !Number.isFinite(speed) ? 0 : Math.max(0, speed)
-    // A second fix at the same instant replaces the first.
     const last = this.fixes[this.fixes.length - 1]
-    if (last && t <= last.t) { last.v = v; this.accel = this.slope(); return }
-    this.fixes.push({ t, v })
-    while (this.fixes.length > 2 && t - this.fixes[0].t > this.window) this.fixes.shift()
+    // Where the output is now: the glide starts from here. A second fix at
+    // the same instant replaces the first and keeps the first one's start.
+    const start = last && t <= last.t && this.seg ? this.seg.from : this.curve(t)
+    if (last && t <= last.t) { last.v = v }
+    else {
+      this.fixes.push({ t, v })
+      while (this.fixes.length > 2 && t - this.fixes[0].t > this.window) this.fixes.shift()
+    }
     this.accel = this.slope()
+    this.aim(this.fixes[this.fixes.length - 1].t, v, start)
   }
 
   // Least-squares slope over the window, in m/s^2.
@@ -99,14 +115,48 @@ export class SpeedTracker {
     return clamp(0.3 * reg + 0.7 * step, -12, 12)
   }
 
+  // Point the output at the line through this fix: v + accel * (t' - t),
+  // reached `blend` ms from now with its slope, starting from `start`
+  // ({ v, s } at t). No start (the first fix, or after going stale) snaps.
+  aim(t, v, start) {
+    const n = this.fixes.length
+    const gap = n >= 2 ? this.fixes[n - 1].t - this.fixes[n - 2].t : this.blend[1]
+    const T = clamp(gap, this.blend[0], this.blend[1])
+    const a = this.accel
+    const from = start || { v, s: 0 }
+    this.seg = { t0: t, from, fix: { t, v }, a, t1: t + T, v1: v + a * T / 1000 }
+  }
+
+  // The output { v, s } (m/s, m/s^2) at time t, or null with nothing to go on.
+  curve(t) {
+    const g = this.seg, last = this.fixes[this.fixes.length - 1]
+    if (!g || !last || t - last.t > this.staleAfter) return null
+    if (t < g.t1) {
+      // Cubic Hermite: starts at the old speed and slope, lands on the new
+      // line with its slope.
+      const h = (g.t1 - g.t0) / 1000, u = clamp((t - g.t0) / (g.t1 - g.t0), 0, 1)
+      const u2 = u * u, u3 = u2 * u
+      const h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2
+      const d00 = 6 * u2 - 6 * u, d10 = 3 * u2 - 4 * u + 1, d01 = -6 * u2 + 6 * u, d11 = 3 * u2 - 2 * u
+      const v = h00 * g.from.v + h10 * h * g.from.s + h01 * g.v1 + h11 * h * g.a
+      const s = (d00 * g.from.v + d01 * g.v1) / h + d10 * g.from.s + d11 * g.a
+      return v > 0 ? { v, s } : { v: 0, s: 0 }
+    }
+    // On the line, carried on at most maxExtrapolate past the fix, then held.
+    const until = g.fix.t + this.maxExtrapolate
+    const tc = Math.min(t, Math.max(until, g.t1))
+    const v = g.fix.v + g.a * (tc - g.fix.t) / 1000
+    return v > 0 ? { v, s: t < until ? g.a : 0 } : { v: 0, s: 0 }
+  }
+
   // Estimated { v, a, stale } at time t.
   at(t) {
     const last = this.fixes[this.fixes.length - 1]
     if (!last) return { v: 0, a: 0, stale: true }
     const age = t - last.t
     if (age > this.staleAfter) return { v: last.v, a: 0, stale: true }
-    const dt = clamp(age, 0, this.maxExtrapolate) / 1000
-    const v = Math.max(0, last.v + this.accel * dt)
+    const c = this.curve(t)
+    const v = c ? c.v : last.v
     return { v, a: v > 0 ? this.accel : 0, stale: false }
   }
 }
@@ -130,6 +180,23 @@ export function loadFromMotion(v, a, car = CARS[DEFAULT_CAR]) {
 // A virtual automatic. Each gear is described by the road speed it reaches
 // at redline, so a profile can be tall or short without wheel sizes and
 // final drives. rpm = speed * redline / gearTop.
+//
+// It shifts on where the car is going, not only on where the rpm is. At a
+// light load the upshift point and the downshift point of the next gear are
+// a km/h or two apart, so a steady 30 km/h with the foot wandering ±1.5 km/h
+// crossed both lines over and over: a down-up pair every few seconds. A
+// real automatic reads the trend. Speeding up, it shifts up; slowing down,
+// it shifts down; holding a speed, it holds the gear, and only drops one when
+// the engine would lug or the driver asks for power (kickdown). The trend is
+// the speed's slope over a second or two, so a noisy fix cannot flip it, and
+// a shift the other way waits REVERSE_MS after the last one.
+const TREND_TAU = 1.5 // s: how long the speed trend looks back
+const SPEEDING_UP = 0.5 // m/s^2: above this the car is pulling (0-50 km/h in 15 s is ~0.9)
+const SLOWING = -0.5 // m/s^2: below this it is slowing (a lift with regen is ~-1.5)
+const REVERSE_MS = 3000 // ms before a shift may undo the last one
+const DWELL_MS = 2000 // holding a speed, a shift's reason has to last this long
+const LUG = 0.8 // holding a speed, drop a gear only under this share of the downshift point (or near idle)
+const SETTLE = 1.15 // holding a speed, shift up only into a gear this far above where it would drop
 export class Gearbox {
   constructor(profile, mode = DEFAULT_MODE) {
     this.setProfile(profile)
@@ -139,6 +206,9 @@ export class Gearbox {
     this.lastShift = -Infinity
     this.shiftUntil = 0
     this.shiftDir = 0
+    this.trend = 0 // m/s^2, the speed's slope over ~TREND_TAU
+    this.lastV = null
+    this.want = { dir: 0, since: 0 } // a holding-speed shift waiting out DWELL_MS
   }
 
   setProfile(p) {
@@ -159,22 +229,52 @@ export class Gearbox {
     const pos = Math.max(0, load)
     const upAt = p.redline * lerp(m.upLow, m.upHigh, pos)
     const downAt = p.redline * m.down
-    const canShift = t - this.lastShift > 700
 
-    if (canShift) {
-      const r = this.rpmIn(this.gear, v)
-      if (this.gear < p.gears.length && r > upAt) {
-        this.shift(t, +1)
-      } else if (this.gear > 1) {
-        const lower = this.rpmIn(this.gear - 1, v)
-        // Never drop into a gear that would want to shift straight back up:
-        // the lower gear has to land well under the upshift point, or the box
-        // hunts between two gears for as long as the load holds.
-        const room = lower < upAt * 0.9
-        const kick = pos > m.kick && room
-        if ((r < downAt && room) || kick) this.shift(t, -1)
-      }
+    // The speed's trend, from the speed itself (it glides, so its slope is
+    // clean). A gap (parked, or a first step) starts it afresh.
+    if (this.lastV == null || dt <= 0 || dt > 0.5) this.trend = 0
+    else this.trend += ((v - this.lastV) / dt - this.trend) * (1 - Math.exp(-dt / TREND_TAU))
+    this.lastV = v
+    const speedingUp = this.trend > SPEEDING_UP, slowing = this.trend < SLOWING
+
+    const since = t - this.lastShift
+    const may = (dir) => since > (dir === -this.shiftDir ? REVERSE_MS : 700)
+    // Holding a speed, a shift waits until its reason has lasted DWELL_MS:
+    // a wander of the foot crosses a shift line for a second, not for two.
+    const held = (dir) => {
+      if (this.want.dir !== dir) this.want = { dir, since: t }
+      return t - this.want.since >= DWELL_MS
     }
+    let wanted = 0
+    const r = this.rpmIn(this.gear, v)
+    // Holding a speed, the next gear has to land clear of the downshift
+    // point, so the first dip in speed does not bring the old gear back.
+    // Not at all while slowing (the revs are falling anyway). The redline
+    // always gets its upshift.
+    const floor = Math.max(downAt * LUG, p.idle * 1.1) // holding a speed, lugging below this
+    const settles = speedingUp || (!slowing && this.gear < p.gears.length &&
+      this.rpmIn(this.gear + 1, v) > Math.max(downAt, floor) * SETTLE)
+    if (this.gear < p.gears.length && r > upAt && (settles || r > p.redline * 0.95)) {
+      wanted = +1
+      if (r > p.redline * 0.95 || ((speedingUp || held(+1)) && may(+1))) this.shift(t, +1)
+    } else if (this.gear > 1) {
+      const lower = this.rpmIn(this.gear - 1, v)
+      // Never drop into a gear that would want to shift straight back up:
+      // the lower gear has to land well under the upshift point, or the box
+      // hunts between two gears for as long as the load holds.
+      const room = lower < upAt * 0.9
+      // Kickdown wants the car to be pulling, so one noisy reading of load
+      // while cruising cannot drop a gear.
+      const kick = pos > m.kick && room && this.trend > 0
+      // Slowing: down at the downshift point. Holding a speed or pulling:
+      // only when the engine would lug.
+      const low = r < (slowing ? downAt : floor) && room
+      // Below idle is never held, however recent the last shift.
+      const stall = r < p.idle && room
+      if (low || kick || stall) wanted = -1
+      if (stall || ((kick || (low && (slowing || held(-1)))) && may(-1))) this.shift(t, -1)
+    }
+    if (wanted !== this.want.dir) this.want = { dir: 0, since: t }
 
     // Road rpm. Below the speed where first gear pulls idle, the clutch (or
     // converter) is slipping: rpm floats above idle with the throttle, which
@@ -224,6 +324,7 @@ export class Gearbox {
 
   shift(t, dir) {
     this.gear += dir
+    this.want = { dir: 0, since: t }
     this.lastShift = t
     this.shiftDir = dir
     this.shiftUntil = t + (dir > 0 ? 140 : 90)

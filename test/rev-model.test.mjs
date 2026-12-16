@@ -35,6 +35,24 @@ test('SpeedTracker sees a lift-off within one fix', () => {
   assert.ok(tr.accel < 0, `accel=${tr.accel}`)
 })
 
+test('SpeedTracker glides onto noisy fixes: no step in the speed at a fix', () => {
+  // A slow climb (0.4 m/s^2) with GPS-like noise on each 1 Hz fix. Jumping
+  // to each fix put a 1.5 km/h step in one 20 ms tick, heard as a staircase
+  // in the engine's pitch.
+  let seed = 7
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647)
+  const tr = new SpeedTracker()
+  let prev = null, worst = 0
+  for (let t = 0; t < 20000; t += 20) {
+    if (t % 1000 === 0) tr.push(t, 8 + 0.4 * t / 1000 + (rnd() - 0.5) * 0.4)
+    const v = tr.at(t).v
+    if (prev != null && t > 4000) worst = Math.max(worst, Math.abs(v - prev))
+    prev = v
+  }
+  const perTick = 0.4 * 0.02
+  assert.ok(worst < perTick * 4, `worst step ${(worst * 3.6).toFixed(3)} km/h per tick`)
+})
+
 test('SpeedTracker replaces a fix that arrives at the same instant', () => {
   const tr = new SpeedTracker()
   tr.push(0, 0); tr.push(1000, 5); tr.push(1000, 6)
@@ -190,6 +208,60 @@ test('the gearbox does not hunt under a steady part-throttle pull or a steady cr
       }
     }
   }
+})
+
+// The whole pipeline, the way the car drives it: 1 Hz GPS fixes with noise,
+// the tracker, the load and its 150 ms smoothing, the gearbox.
+function cruise(p, mode, speedKmh, seconds, loadOverride) {
+  let seed = 7
+  const noise = () => { let u = 0; for (let i = 0; i < 6; i++) { seed = (seed * 1103515245 + 12345) % 2147483648; u += seed / 2147483648 } return (u - 3) * 0.1 }
+  const tr = new SpeedTracker(), gb = new Gearbox(p, mode)
+  const out = []
+  let load = 0, next = 0
+  for (let t = 0; t <= seconds * 1000; t += 20) {
+    if (t >= next) { tr.push(t, kmh(speedKmh(t)) + noise()); next = t + 1000 }
+    const est = tr.at(t)
+    load += (loadFromMotion(est.v, est.a, car) - load) * (1 - Math.exp(-0.02 / 0.15))
+    out.push({ t, ...gb.step(t, est.v, loadOverride ? loadOverride(t, load) : load, 0.02) })
+  }
+  return out
+}
+const shiftsIn = (run, from) => run.filter((s, i) => i && s.t > from && s.gear !== run[i - 1].gear)
+
+test('holding a speed with the foot wandering ±1.5 km/h, the gearbox holds its gear', () => {
+  for (const [name, p] of Object.entries(ENGINES)) {
+    if (p.turbine) continue
+    for (const mode of ['comfort', 'normal', 'sport']) {
+      for (const at of [20, 30, 45, 60, 80, 100]) {
+        // ±1.5 km/h over 8 s plus a slower ±0.75: a real foot, not a cruise control.
+        const v = (t) => at + 1.5 * Math.sin(t / 8000 * 2 * Math.PI) + 0.75 * Math.sin(t / 3100)
+        const run = cruise(p, mode, v, 180)
+        const shifts = shiftsIn(run, 20000)
+        assert.ok(shifts.length <= 1, `${name} ${mode} ${at} km/h: ${shifts.length} shifts after settling`)
+      }
+    }
+  }
+})
+
+test('kickdown: flooring it from a cruise drops a gear within about a second', () => {
+  const p = PROFILES.v8
+  // 60 km/h cruise, then from 30 s a hard pull (3 m/s^2) at full load.
+  const v = (t) => (t < 30000 ? 60 : 60 + (t - 30000) / 1000 * 3 * 3.6)
+  const run = cruise(p, 'normal', v, 33, (t, load) => (t < 30000 ? load : 1))
+  const before = run.find((s) => s.t === 29000).gear
+  const down = run.find((s) => s.t > 30000 && s.gear < before)
+  assert.ok(down, `stayed in ${before}`)
+  assert.ok(down.t - 30000 < 1500, `kicked down after ${down.t - 30000} ms`)
+})
+
+test('lifting off a cruise still shifts down on the way to a stop', () => {
+  const p = PROFILES.v8
+  const v = (t) => (t < 30000 ? 70 : Math.max(0, 70 - (t - 30000) / 1000 * 1.5 * 3.6))
+  const run = cruise(p, 'normal', v, 44)
+  const top = run.find((s) => s.t === 29000).gear
+  const end = run[run.length - 1].gear
+  assert.ok(end <= 2, `ended in ${end} from ${top}`)
+  for (let i = 1; i < run.length; i++) if (run[i].t > 30000) assert.ok(run[i].gear <= run[i - 1].gear, 'no upshift while slowing')
 })
 
 // ── Simulation mode: a finger on the rev meter drives FreeRev ────────────
