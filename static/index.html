@@ -28,6 +28,17 @@
        car; CarPlay floats on it in day. Same value as --dash-a in
        rev-gauge.css (the dash band), which this page loads only with the dash. */
     --cp-floor: #ededee;
+    /* The gutter round the CarPlay video, so it floats on the floor like the
+       car's own cards: the media player sits this far from the screen edge. */
+    --cp-gap: 16px;
+    /* Its shadow, from one light above the top of the screen: --cp-light is
+       the light's angle from straight-on (0deg = a light in front of the
+       glass, no cast shadow; larger = lower over the top edge, longer
+       shadow), --cp-lift how far the video seems to float over the floor.
+       The cast shadow drops lift x tan(angle) and softens with the lift. */
+    --cp-light: 30deg;
+    --cp-lift: 14px;
+    --cp-drop: calc(var(--cp-lift) * tan(var(--cp-light)));
     --mcu-bg: #f4f4f1;
     --mcu-surface: #fbfbf9;
     --mcu-surface-hi: #ffffff;
@@ -129,6 +140,10 @@
     position: relative;
     flex: 0 0 auto;        /* exactly the video's height; the band takes the rest */
     width: 100%;
+    box-sizing: border-box;
+    /* In both themes and aspects, so the video's rect (touch mapping caches
+       it) does not move when day turns to night. */
+    padding: var(--cp-gap);
   }
   #carplay {
     width: 100%;
@@ -160,7 +175,7 @@
      - The stage behind the video takes the floor colour, so the corners
        outside the squircle clip (#player) and, in full screen, the bars
        beside the video match the car's screen, not the page's warm white.
-     - A soft shadow under the video. It is a static layer behind the canvas
+     - A soft shadow under the video, lit from above (--cp-light). It is a static layer behind the canvas
        (::after, z-index -1 inside the isolated stage), not a filter on the
        canvas, so the car's GPU does not re-blur it on every video frame.
        It is sized like the canvas (which fits the viewport at the video's
@@ -177,13 +192,26 @@
   }
   html:not(.night)[data-aspect="full"] #carplay-stage::after,
   html:not(.night) #route-carplay:has(#carplay-dock.rv-dock:not(.rv-dark)) #carplay-stage::after {
-    content: ""; position: absolute; top: 0; left: 50%; z-index: -1; pointer-events: none;
-    width: min(100vw, 100vh * var(--cp-ar, 1.2834)); aspect-ratio: var(--cp-ar, 1.2834);
+    content: ""; position: absolute; top: var(--cp-gap); left: 50%; z-index: -1; pointer-events: none;
+    width: min(100vw - 2 * var(--cp-gap), (100vh - 2 * var(--cp-gap)) * var(--cp-ar, 1.2834));
+    aspect-ratio: var(--cp-ar, 1.2834);
     transform: translateX(-50%);
     /* ≈ the squircle's visual radius (SQUIRCLE_RADIUS, ~3.6 % of the width,
        plus its smoothing); % radii follow the box in both aspects. */
     border-radius: 4.5% / calc(4.5% * var(--cp-ar, 1.2834));
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.16), 0 1px 4px rgba(0, 0, 0, 0.10);
+    /* Three layers, all inside the 16 px gutter, so none is cut off by the
+       screen edge (full screen) and the sides never reach it:
+       - ambient: sky light from every side, a faint even rim all round;
+       - contact: the tight dark edge where the card is closest to the floor,
+         nudged a little way down the light;
+       - key: the cast shadow of the light above, dropped by --cp-drop
+         (≈ 8 px at 30deg) and pulled in by a negative spread, so it reads
+         as falling down the screen, not as a halo. At 30deg / 14 px it ends
+         ≈ 16 px below the video, 8 px out at the sides, none above. */
+    box-shadow:
+      0 0 calc(var(--cp-lift) * 0.6) rgba(0, 0, 0, 0.07),
+      0 calc(var(--cp-drop) * 0.2) calc(var(--cp-lift) * 0.25) rgba(0, 0, 0, 0.10),
+      0 var(--cp-drop) calc(var(--cp-lift) * 0.95) calc(var(--cp-lift) * -0.4) rgba(0, 0, 0, 0.20);
   }
   /* The engine sound's settings (rev.html?embed=1) in a sheet over CarPlay,
      so changing car or gauge style does not leave the page and drop CarPlay. */
@@ -280,6 +308,8 @@
      would intersect). */
   #player {
     /* aspect-ratio is set inline by JS from the active mode's dims. */
+    max-width: calc(100vw - 2 * var(--cp-gap));
+    max-height: calc(100vh - 2 * var(--cp-gap));
     border-radius: 0;
     clip-path: url(#squircle-clip);
   }
